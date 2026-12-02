@@ -355,3 +355,31 @@ def test_failing_refresh_does_not_break_incremental_apply(tmp_path, monkeypatch)
         assert storage.read_manifest() is not None
     finally:
         storage.close()
+
+
+def test_record_folders_cannot_leave_the_repository(tmp_path):
+    import pytest
+
+    from synaptiq.core.records.model import (
+        RecordsConfigError,
+        discover_record_files,
+        load_config,
+    )
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.md").write_text("---\nid: br:x/secret\n---\n", encoding="utf-8")
+    repo = tmp_path / "repo"
+    (repo / "rules").mkdir(parents=True)
+    (repo / "rules" / "own.md").write_text("---\nid: br:x/own\n---\n", encoding="utf-8")
+    (repo / "rules" / "link.md").symlink_to(outside / "secret.md")
+    (repo / "rules" / "dir").symlink_to(outside, target_is_directory=True)
+
+    (repo / "synaptiq.toml").write_text('[records]\npaths = ["../outside"]\n', encoding="utf-8")
+    with pytest.raises(RecordsConfigError):
+        load_config(repo)
+
+    (repo / "synaptiq.toml").write_text('[records]\npaths = ["rules"]\n', encoding="utf-8")
+    config = load_config(repo)
+    assert config is not None
+    assert discover_record_files(repo, config) == ["rules/own.md"]

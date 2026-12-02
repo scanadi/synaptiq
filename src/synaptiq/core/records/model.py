@@ -188,18 +188,24 @@ def load_config(repo_path: Path) -> RecordsConfig | None:
     computed = table.get("computed", {})
     if not isinstance(computed, dict):
         raise RecordsConfigError(f"{CONFIG_FILENAME} [records.computed] must be a table")
-    return RecordsConfig.from_dict({**table, "paths": [p.strip("/") for p in paths]})
+    folders = [p.strip("/") for p in paths]
+    if any(not f or ".." in Path(f).parts for f in folders):
+        raise RecordsConfigError(
+            f"{CONFIG_FILENAME} [records] paths must be folders inside the repository"
+        )
+    return RecordsConfig.from_dict({**table, "paths": folders})
 
 
 def discover_record_files(repo_path: Path, config: RecordsConfig) -> list[str]:
     """Repo-relative paths of every ``*.md`` record under the configured folders."""
     found: set[str] = set()
+    root = repo_path.resolve()
     for folder in config.paths:
         base = repo_path / folder
         if not base.is_dir():
             continue
         for path in base.rglob("*.md"):
-            if path.is_file():
+            if path.is_file() and path.resolve().is_relative_to(root):
                 found.add(path.relative_to(repo_path).as_posix())
     return sorted(found)
 
