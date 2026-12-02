@@ -1,6 +1,6 @@
 [project]
 name = "synaptiq"
-version = "2.0.5"
+version = "2.2.0"
 description = "Graph-powered code intelligence engine — indexes codebases into a knowledge graph, exposed via MCP tools for AI agents and a CLI for developers."
 readme = "README.md"
 license = "MIT"
@@ -37,7 +37,7 @@ dependencies = [
     "igraph>=1.0.0",
     "leidenalg>=0.11.0",
     "fastembed>=0.7.0",
-    "mcp>=1.0.0",
+    "mcp>=2.3.0",
     "watchfiles>=1.0.0",
     "pathspec>=1.0.4",
     # Arrow COPY FROM is the measured-fastest bulk-load path (W2.3); promoted from
