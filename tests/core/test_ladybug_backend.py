@@ -6,6 +6,7 @@ import json
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -476,7 +477,7 @@ class TestRecoveryAndRebuildSafety:
                     "import ladybug, os, sys; "
                     "db = ladybug.Database(sys.argv[1]); "
                     "connection = ladybug.Connection(db); "
-                    'connection.execute(\"CREATE (n:Item {id: \\\"one\\\"})\"); '
+                    'connection.execute("CREATE (n:Item {id: \\"one\\"})"); '
                     "os._exit(0)"
                 ),
                 str(db),
@@ -522,6 +523,77 @@ class TestRecoveryAndRebuildSafety:
         assert wal.exists()
         assert meta.exists()
 
+    @staticmethod
+    def _hold_probe_lock(db: Path, seconds: float):
+        """Hold the WAL probe lock from another thread for *seconds*."""
+        import threading
+
+        from synaptiq.core.storage import ladybug_backend
+
+        held = threading.Event()
+
+        def _hold() -> None:
+            with ladybug_backend._wal_recovery_lock(db):
+                held.set()
+                time.sleep(seconds)
+
+        thread = threading.Thread(target=_hold, daemon=True)
+        thread.start()
+        assert held.wait(5)
+        return thread
+
+    def test_read_only_probe_skips_when_another_probe_runs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A reader never queues behind another process's WAL probe."""
+        from synaptiq.core.storage.ladybug_backend import is_lock_error, open_with_recovery
+
+        db = tmp_path / "kuzu"
+        wal = tmp_path / "kuzu.wal"
+        meta = tmp_path / "meta.json"
+        db.write_bytes(b"checkpoint")
+        wal.write_bytes(b"pending")
+        meta.write_text("{}", encoding="utf-8")
+
+        def _no_probe(*args, **kwargs):
+            raise AssertionError("a busy probe lock must not spawn a probe child")
+
+        monkeypatch.setattr("synaptiq.core.storage.ladybug_backend.subprocess.run", _no_probe)
+        holder = self._hold_probe_lock(db, 2.0)
+        started = time.monotonic()
+        with pytest.raises(RuntimeError) as excinfo:
+            open_with_recovery(db, meta, read_only=True)
+        assert time.monotonic() - started < 1.0
+        assert is_lock_error(excinfo.value)
+        assert db.exists()
+        assert wal.exists()
+        assert meta.exists()
+        holder.join(5)
+
+    def test_read_write_probe_waits_for_probe_lock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A writer still waits for a running probe, then probes itself."""
+        from synaptiq.core.storage import ladybug_backend
+
+        db = tmp_path / "kuzu"
+        wal = tmp_path / "kuzu.wal"
+        db.write_bytes(b"checkpoint")
+        wal.write_bytes(b"pending")
+        calls: list[float] = []
+
+        def _probe(*args, **kwargs):
+            calls.append(time.monotonic())
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr("synaptiq.core.storage.ladybug_backend.subprocess.run", _probe)
+        holder = self._hold_probe_lock(db, 0.3)
+        started = time.monotonic()
+        ladybug_backend._probe_wal_recovery(db)
+        assert len(calls) == 1
+        assert calls[0] - started >= 0.2
+        holder.join(5)
+
     def test_open_with_recovery_handles_native_map_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -539,9 +611,7 @@ class TestRecoveryAndRebuildSafety:
             calls["n"] += 1
             if calls["n"] == 1:
                 raise IndexError("unordered_map::at: key not found")
-            return real_init(
-                self, path, read_only=read_only, _build_fts_indexes=_build_fts_indexes
-            )
+            return real_init(self, path, read_only=read_only, _build_fts_indexes=_build_fts_indexes)
 
         monkeypatch.setattr(LadybugBackend, "initialize", flaky_init)
 
@@ -552,9 +622,7 @@ class TestRecoveryAndRebuildSafety:
         finally:
             storage.close()
 
-    def test_reraises_schema_mismatch_read_only_without_wiping(
-        self, tmp_path: Path
-    ) -> None:
+    def test_reraises_schema_mismatch_read_only_without_wiping(self, tmp_path: Path) -> None:
         """A read-only open of an older-synaptiq index (schema mismatch) must
         re-raise WITHOUT wiping — it's a valid database that needs a rebuild,
         not corruption. Regression for review F1/F15: the old code wiped the
@@ -627,9 +695,7 @@ class TestRecoveryAndRebuildSafety:
         assert db.exists()
 
         def locked_init(self, path, *, read_only=False, _build_fts_indexes=True):
-            raise RuntimeError(
-                "Could not set lock on file : kuzu.lock. Lock is held by PID 999."
-            )
+            raise RuntimeError("Could not set lock on file : kuzu.lock. Lock is held by PID 999.")
 
         monkeypatch.setattr(LadybugBackend, "initialize", locked_init)
 
@@ -653,9 +719,7 @@ class TestRecoveryAndRebuildSafety:
             calls["n"] += 1
             if calls["n"] == 1:
                 raise RuntimeError(f"IO exception: {path} is not a valid Lbug database file.")
-            return real_init(
-                self, path, read_only=read_only, _build_fts_indexes=_build_fts_indexes
-            )
+            return real_init(self, path, read_only=read_only, _build_fts_indexes=_build_fts_indexes)
 
         monkeypatch.setattr(LadybugBackend, "initialize", flaky_init)
 
@@ -742,9 +806,9 @@ class TestBulkLoadPartialCopyAborts:
         try:
             # Live index with a known state that must survive untouched.
             backend.bulk_load(_build_small_graph())
-            edges_before = backend.execute_raw(
-                "MATCH (a)-[r:CodeRelation]->(b) RETURN count(r)"
-            )[0][0]
+            edges_before = backend.execute_raw("MATCH (a)-[r:CodeRelation]->(b) RETURN count(r)")[
+                0
+            ][0]
             assert edges_before == 1
 
             # New graph with TWO distinct relationship pairs so _bulk_load_rels
@@ -789,9 +853,9 @@ class TestBulkLoadPartialCopyAborts:
             caller_id = generate_id(NodeLabel.FUNCTION, "src/a.py", "caller")
             assert backend.get_node(caller_id) is not None
             assert backend.get_node(f1.id) is None
-            edges_after = backend.execute_raw(
-                "MATCH (a)-[r:CodeRelation]->(b) RETURN count(r)"
-            )[0][0]
+            edges_after = backend.execute_raw("MATCH (a)-[r:CodeRelation]->(b) RETURN count(r)")[0][
+                0
+            ]
             assert edges_after == 1
 
             # The aborted .rebuild database was wiped by bulk_load's handler.
@@ -821,9 +885,7 @@ class TestBulkLoadPartialCopyAborts:
             callee_id = generate_id(NodeLabel.FUNCTION, "src/a.py", "callee")
             assert backend.get_node(caller_id) is not None
             assert backend.get_node(callee_id) is not None
-            edges = backend.execute_raw(
-                "MATCH (a)-[r:CodeRelation]->(b) RETURN count(r)"
-            )[0][0]
+            edges = backend.execute_raw("MATCH (a)-[r:CodeRelation]->(b) RETURN count(r)")[0][0]
             assert edges == 1  # loaded exactly once via row-by-row fallback
         finally:
             backend.close()
@@ -1954,3 +2016,165 @@ class TestApplyGraphDelta:
         backend.apply_graph_delta(GraphDelta())
 
         assert "BEGIN TRANSACTION" not in spy.log
+
+
+# ---------------------------------------------------------------------------
+# CALLS provenance roles
+# ---------------------------------------------------------------------------
+
+
+def _call_rows(backend: LadybugBackend, src: str, tgt: str) -> list[tuple[str | None, float]]:
+    rows = backend.execute_raw(
+        "MATCH (a)-[r:CodeRelation]->(b) "
+        "WHERE a.id = $src AND b.id = $tgt AND r.rel_type = 'calls' "
+        "RETURN r.role, r.confidence",
+        {"src": src, "tgt": tgt},
+    )
+    return [(row[0], float(row[1])) for row in rows]
+
+
+@pytest.mark.parametrize("rest_first", [False, True])
+def test_calls_edge_roles_merge_for_same_pair(tmp_path: Path, rest_first: bool) -> None:
+    """A pair that is both a direct and a REST call is ONE row with both roles,
+    in the bulk path and in the incremental delta path, whatever the order."""
+    from synaptiq.core.storage.base import GraphDelta
+
+    caller = _make_node(name="client", file_path="src/client.py")
+    callee = _make_node(name="list_items", file_path="src/server.py")
+    direct = GraphRelationship(
+        id=f"calls:{caller.id}->{callee.id}",
+        type=RelType.CALLS,
+        source=caller.id,
+        target=callee.id,
+        properties={"confidence": 1.0},
+    )
+    rest = GraphRelationship(
+        id=f"rest_calls:{caller.id}->{callee.id}",
+        type=RelType.CALLS,
+        source=caller.id,
+        target=callee.id,
+        properties={"confidence": 0.9, "role": "rest"},
+    )
+    rels = [rest, direct] if rest_first else [direct, rest]
+
+    g = KnowledgeGraph()
+    g.add_node(caller)
+    g.add_node(callee)
+    for rel in rels:
+        g.add_relationship(rel)
+
+    bulk = LadybugBackend()
+    bulk.initialize(tmp_path / "bulk")
+    try:
+        bulk.bulk_load(g)
+        assert _call_rows(bulk, caller.id, callee.id) == [("direct;rest", 1.0)]
+    finally:
+        bulk.close()
+
+    inc = LadybugBackend()
+    inc.initialize(tmp_path / "inc")
+    try:
+        inc.add_nodes([caller, callee])
+        inc.apply_graph_delta(GraphDelta(edges_add=list(rels)))
+        assert _call_rows(inc, caller.id, callee.id) == [("direct;rest", 1.0)]
+        # Row-by-row insert path (bulk fallback / apply_reindex) agrees.
+        inc.add_relationships(list(rels))
+        assert _call_rows(inc, caller.id, callee.id) == [("direct;rest", 1.0)]
+    finally:
+        inc.close()
+
+
+def test_traverse_with_depth_returns_path_confidence_and_role(backend: LadybugBackend) -> None:
+    """Each hit carries the best path product and the role of its last hop."""
+    leaf = _make_node(name="leaf")
+    mid = _make_node(name="mid")
+    top = _make_node(name="top")
+    api = _make_node(name="api", file_path="src/client.py")
+    g = KnowledgeGraph()
+    for n in (leaf, mid, top, api):
+        g.add_node(n)
+    g.add_relationship(
+        GraphRelationship(
+            id="c1",
+            type=RelType.CALLS,
+            source=mid.id,
+            target=leaf.id,
+            properties={"confidence": 0.5},
+        )
+    )
+    g.add_relationship(
+        GraphRelationship(
+            id="c2",
+            type=RelType.CALLS,
+            source=top.id,
+            target=mid.id,
+            properties={"confidence": 0.8},
+        )
+    )
+    g.add_relationship(
+        GraphRelationship(
+            id="c3",
+            type=RelType.CALLS,
+            source=api.id,
+            target=leaf.id,
+            properties={"confidence": 1.0, "role": "rest"},
+        )
+    )
+    backend.bulk_load(g)
+
+    hits = {h.node.name: h for h in backend.traverse_with_depth(leaf.id, 3)}
+    assert hits["mid"].depth == 1 and hits["mid"].confidence == pytest.approx(0.5)
+    assert hits["mid"].role == "" and hits["mid"].edge_confidence == pytest.approx(0.5)
+    assert hits["top"].depth == 2 and hits["top"].confidence == pytest.approx(0.4)
+    assert hits["top"].edge_confidence == pytest.approx(0.8)
+    assert hits["api"].role == "rest" and hits["api"].confidence == pytest.approx(1.0)
+    # traverse() still returns plain nodes.
+    assert {n.name for n in backend.traverse(leaf.id, 3)} == {"mid", "top", "api"}
+
+
+def test_traverse_with_depth_reports_best_path_confidence(backend: LadybugBackend) -> None:
+    """A hit reports its best path within the depth bound, not its shortest.
+
+    x -> t is a 0.5 fuzzy edge; x -> y -> t is 1.0 x 1.0. x stays at depth 1 but
+    must carry 1.0 (and the last hop of that path, x -> y), so a 0.8 filter keeps
+    it. A path longer than the depth bound never counts, and a cycle (t -> x)
+    neither loops nor lifts a confidence.
+    """
+    t, x, y = (_make_node(name=n) for n in ("t", "x", "y"))
+    far, mid2 = _make_node(name="far"), _make_node(name="mid2")
+    g = KnowledgeGraph()
+    for n in (t, x, y, far, mid2):
+        g.add_node(n)
+    edges = [
+        (x, t, 0.5, ""),
+        (x, y, 1.0, "rest"),
+        (y, t, 1.0, ""),
+        (t, x, 1.0, ""),
+        # far reaches t at 0.5 in one hop, at 1.0 only in three hops.
+        (far, t, 0.5, ""),
+        (far, mid2, 1.0, ""),
+        (mid2, y, 1.0, ""),
+    ]
+    for i, (src, tgt, conf, role) in enumerate(edges):
+        props = {"confidence": conf}
+        if role:
+            props["role"] = role
+        g.add_relationship(
+            GraphRelationship(
+                id=f"c{i}", type=RelType.CALLS, source=src.id, target=tgt.id, properties=props
+            )
+        )
+    backend.bulk_load(g)
+
+    hits = {h.node.name: h for h in backend.traverse_with_depth(t.id, 2)}
+    assert set(hits) == {"x", "y", "far", "mid2"}
+    assert hits["x"].depth == 1
+    assert hits["x"].confidence == pytest.approx(1.0)
+    assert hits["x"].role == "rest" and hits["x"].edge_confidence == pytest.approx(1.0)
+    assert hits["y"].depth == 1 and hits["y"].confidence == pytest.approx(1.0)
+    # The 1.0 path to far needs 3 hops; with depth 2 only the 0.5 edge counts.
+    assert hits["far"].depth == 1 and hits["far"].confidence == pytest.approx(0.5)
+    deeper_hits = backend.traverse_with_depth(t.id, 3)
+    deeper = {h.node.name: h for h in deeper_hits}
+    assert deeper["far"].depth == 1 and deeper["far"].confidence == pytest.approx(1.0)
+    assert sorted(h.node.name for h in deeper_hits) == ["far", "mid2", "x", "y"]

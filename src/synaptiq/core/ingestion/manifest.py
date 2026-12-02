@@ -53,7 +53,34 @@ logger = logging.getLogger(__name__)
 #: rebuild (§8 trigger 2) — we never migrate a manifest; the source of truth is
 #: always the code (cf. ``open_with_recovery``'s "rebuildable derived artifact"
 #: stance). This is the "engine + synaptiq schema version" gate.
-CURRENT_MANIFEST_VERSION = 1
+#: v2: CALLS ``role`` carries provenance (``rest``, merged per pair).
+#: v3: workspace-package imports, barrel re-export provenance on
+#: IMPORTS ``out_edges``, re-exports folded into the File signature, and the
+#: workspace fingerprint/package map in the index row.
+#: v4-v10 were bumped in parallel on several lanes and merged into one version:
+#:   - TS/JS string ``switch`` cases label CALLS ``role`` with
+#:   ``case[<discriminant>]:<keys>``.
+#:   - cross-file link edges (REST) leave ``out_edges``; their facts
+#:   ride the File node and are refreshed on every incremental apply.
+#:   - TS/JS dispatch facts (message literals, map reads) and
+#:   registry / handler-map member roles on CALLS.
+#:   - TS/JS function-valued object properties are method symbols
+#:   (object-literal owners renamed), plus ``register`` CALLS edges.
+#:   - tRPC facts join the cross-file link facts; tRPC CALLS edges
+#:   (role ``trpc:<path>``) are cross-file links.
+#:   - object-literal members carry ``cols``; same-line calls outside
+#:   them are credited to the enclosing symbol.
+#:   - members of objects that escape by name get ``escapes`` and
+#:   ``register`` edges.
+#:   - switch-case labels place calls by column,
+#:   follow fall-through and accept string-subscript discriminants.
+#:   - aliased re-exports
+#:   (``b=a``), import-then-export barrels, merged per-pair import names,
+#:   tsconfig ``paths`` aliases, aliased import names, ``extends``/``baseUrl``,
+#:   and the closure's workspace fields.
+#: v11: case fall-through analysis recognises terminating
+#: ``if``/``else``, ``try``, blocks and nested ``switch`` (fewer case keys).
+CURRENT_MANIFEST_VERSION = 11
 
 #: Edge kinds recorded in ``FileManifest.out_edges`` — the outbound edges the
 #: *resolvers* produce (imports / calls / heritage / types, design §4.3).
@@ -155,6 +182,11 @@ class EdgeRef:
     src: str
     tgt: str
     confidence: float = 1.0
+    #: IMPORTS only: the edge's ``reexports`` value (barrel re-export names, or
+    #: ``*``), ``""`` for an ordinary import. The incremental build re-seeds a
+    #: carried barrel's re-export edges from it so call resolution can follow
+    #: the barrel without re-parsing it.
+    reexports: str = ""
 
 
 @dataclass
@@ -195,10 +227,17 @@ class IndexPending:
     #: One of the consolidation gates (design §9 "every N applies") — reset to 0
     #: whenever a full build stamps a fresh manifest.
     applies_since_consolidation: int = 0
+    #: Always ``False`` (the engine keeps FTS current on writes);
+    #: kept so older manifests still load.
     fts_dirty: bool = False
     hnsw_dirty: bool = False
     community_dirty: bool = False
     process_dirty: bool = False
+    #: git HEAD moved since coupling was computed (at ``IndexManifest.git_head``).
+    #: Set by an incremental apply, cleared only by a full build. Absent in older
+    #: manifests ⇒ ``False``, which is correct: their incremental path rebuilt on
+    #: every HEAD move, so coupling was always at ``git_head``.
+    coupling_stale: bool = False
 
 
 @dataclass
@@ -213,11 +252,35 @@ class IndexManifest:
     #: graph alone and leaves this ``None``; the pipeline/consolidation owner
     #: (W3.2e) populates it when it computes coupling.
     git_head: str | None = None
+    #: HEAD the per-file ``content_sha`` rows were last verified at: the drift
+    #: diff base copied into ``file_shas.json``. A full build sets it to
+    #: ``git_head``; every incremental apply advances it to the HEAD taken
+    #: before its walk, while ``git_head`` keeps the coupling baseline. Absent in
+    #: older manifests ⇒ ``git_head``.
+    shas_head: str | None = None
     #: sha256 over sorted(path → content_sha) — the "am I consistent" check.
     full_fingerprint: str = ""
     #: Last time FTS/HNSW/community/process were made fresh.
     consolidated_at: str = ""
     pending: IndexPending = field(default_factory=IndexPending)
+    #: :attr:`WorkspaceIndex.fingerprint` the imports were resolved against;
+    #: a mismatch with the current tree forces a full rebuild (``package.json``
+    #: is not a walked file, so the content diff cannot see it).
+    workspace_fingerprint: str = ""
+    #: ``{package dir: package name}`` — the added-file closure uses it to pull
+    #: importers of ``@scope/pkg`` specifiers that were unresolved.
+    workspace_packages: dict[str, str] = field(default_factory=dict)
+    #: Every tsconfig ``paths`` key (``@app/*``) — the added-file closure pulls
+    #: importers whose alias import was unresolved.
+    workspace_aliases: list[str] = field(default_factory=list)
+    #: :attr:`WorkspaceIndex.entry_stems` — an added file matching one pulls
+    #: the importers of that package (its specifier may now rank it first).
+    workspace_entry_stems: list[str] = field(default_factory=list)
+    #: Every tsconfig ``baseUrl`` dir — an added file under one pulls importers
+    #: whose matching bare import was unresolved.
+    workspace_base_urls: list[str] = field(default_factory=list)
+    #: :attr:`WorkspaceIndex.alias_target_groups` (multi-target ``*`` aliases).
+    workspace_alias_groups: list[list[str]] = field(default_factory=list)
 
 
 @dataclass
@@ -268,6 +331,13 @@ def build_manifest(
         fm.symbol_ids.append(node.id)
         fm.symbol_sigs[node.id] = symbol_signature(node)
         if node.label is NodeLabel.FILE:
+            # A barrel's re-exports are part of its identity: retargeting
+            # ``export * from`` must pull its importers into re-resolution.
+            raw_reexports = node.properties.get("reexports")
+            if raw_reexports:
+                fm.symbol_sigs[node.id] = hashlib.sha256(
+                    (fm.symbol_sigs[node.id] + "\x00" + json.dumps(raw_reexports)).encode(*_ENC)
+                ).hexdigest()
             fm.content_sha = content_sha(node.content)
             if node.language:
                 fm.language = node.language
@@ -282,6 +352,9 @@ def build_manifest(
     for rel in graph.iter_relationships():
         if rel.type.value not in RESOLVER_REL_TYPES:
             continue
+        # Cross-file link edges are owned by the link refresh, not by a file.
+        if rel.properties and (rel.properties.get("link") or rel.properties.get("rest_link")):
+            continue
         src = graph.get_node(rel.source)
         if src is None or not src.file_path:
             continue
@@ -294,7 +367,10 @@ def build_manifest(
                 confidence = float(rel.properties.get("confidence", 1.0))
             except (TypeError, ValueError):
                 confidence = 1.0
-        fm.out_edges.append(EdgeRef(rel.type.value, rel.source, rel.target, confidence))
+        reexports = ""
+        if rel.type is RelType.IMPORTS and rel.properties:
+            reexports = str(rel.properties.get("reexports", "") or "")
+        fm.out_edges.append(EdgeRef(rel.type.value, rel.source, rel.target, confidence, reexports))
 
     # Canonicalize for deterministic serialization / stable fingerprints.
     for fm in files.values():
@@ -302,13 +378,21 @@ def build_manifest(
         fm.out_edges.sort(key=lambda e: (e.rel_type, e.src, e.tgt, e.confidence))
         fm.unresolved_imports = sorted(set(fm.unresolved_imports))
 
+    workspace = graph.workspace
     index = IndexManifest(
         manifest_version=CURRENT_MANIFEST_VERSION,
         tool_version=tool_version,
         git_head=git_head,
+        shas_head=git_head,
         full_fingerprint=compute_fingerprint({p: f.content_sha for p, f in files.items()}),
         consolidated_at=consolidated_at if consolidated_at is not None else _now_iso(),
         pending=pending if pending is not None else IndexPending(),
+        workspace_fingerprint=workspace.fingerprint if workspace is not None else "",
+        workspace_packages=workspace.package_dirs if workspace is not None else {},
+        workspace_aliases=workspace.alias_patterns if workspace is not None else [],
+        workspace_entry_stems=workspace.entry_stems if workspace is not None else [],
+        workspace_base_urls=workspace.base_urls if workspace is not None else [],
+        workspace_alias_groups=workspace.alias_target_groups if workspace is not None else [],
     )
     return Manifest(index=index, files=files)
 
@@ -457,9 +541,17 @@ def serialize_file_manifest(fm: FileManifest) -> list[str]:
         fm.language,
         json.dumps(fm.symbol_ids),
         json.dumps(fm.symbol_sigs, sort_keys=True),
-        json.dumps([[e.rel_type, e.src, e.tgt, e.confidence] for e in fm.out_edges]),
+        json.dumps([_serialize_edge(e) for e in fm.out_edges]),
         json.dumps(fm.unresolved_imports),
     ]
+
+
+def _serialize_edge(e: EdgeRef) -> list[Any]:
+    """``[rel_type, src, tgt, confidence]`` plus ``reexports`` when non-empty."""
+    row: list[Any] = [e.rel_type, e.src, e.tgt, e.confidence]
+    if e.reexports:
+        row.append(e.reexports)
+    return row
 
 
 def serialize_index_manifest(im: IndexManifest) -> tuple[int, str]:
@@ -472,6 +564,7 @@ def serialize_index_manifest(im: IndexManifest) -> tuple[int, str]:
         "manifest_version": im.manifest_version,
         "tool_version": im.tool_version,
         "git_head": im.git_head,
+        "shas_head": im.shas_head,
         "full_fingerprint": im.full_fingerprint,
         "consolidated_at": im.consolidated_at,
         "pending": {
@@ -482,7 +575,14 @@ def serialize_index_manifest(im: IndexManifest) -> tuple[int, str]:
             "hnsw_dirty": im.pending.hnsw_dirty,
             "community_dirty": im.pending.community_dirty,
             "process_dirty": im.pending.process_dirty,
+            "coupling_stale": im.pending.coupling_stale,
         },
+        "workspace_fingerprint": im.workspace_fingerprint,
+        "workspace_packages": im.workspace_packages,
+        "workspace_aliases": im.workspace_aliases,
+        "workspace_entry_stems": im.workspace_entry_stems,
+        "workspace_base_urls": im.workspace_base_urls,
+        "workspace_alias_groups": im.workspace_alias_groups,
     }
     return im.manifest_version, json.dumps(data)
 
@@ -533,8 +633,9 @@ def _parse_file_manifest_row(row: list[Any]) -> FileManifest | None:
         if not isinstance(e, (list, tuple)) or len(e) < 3:
             return None
         conf = e[3] if len(e) > 3 else 1.0
+        reexports = str(e[4]) if len(e) > 4 and e[4] else ""
         try:
-            out_edges.append(EdgeRef(str(e[0]), str(e[1]), str(e[2]), float(conf)))
+            out_edges.append(EdgeRef(str(e[0]), str(e[1]), str(e[2]), float(conf), reexports))
         except (TypeError, ValueError):
             return None
     return FileManifest(
@@ -580,15 +681,41 @@ def _parse_index_manifest(version_col: Any, data_col: Any) -> IndexManifest | No
         hnsw_dirty=bool(raw_pending.get("hnsw_dirty", False)),
         community_dirty=bool(raw_pending.get("community_dirty", False)),
         process_dirty=bool(raw_pending.get("process_dirty", False)),
+        coupling_stale=bool(raw_pending.get("coupling_stale", False)),
     )
     git_head = data.get("git_head")
+    shas_head = data.get("shas_head", git_head)
+    raw_packages = data.get("workspace_packages") or {}
+    if not isinstance(raw_packages, dict):
+        raw_packages = {}
+    raw_aliases = data.get("workspace_aliases") or []
+    if not isinstance(raw_aliases, list):
+        raw_aliases = []
+    raw_stems = data.get("workspace_entry_stems") or []
+    if not isinstance(raw_stems, list):
+        raw_stems = []
+    raw_base_urls = data.get("workspace_base_urls") or []
+    if not isinstance(raw_base_urls, list):
+        raw_base_urls = []
+    raw_groups = data.get("workspace_alias_groups") or []
+    if not isinstance(raw_groups, list):
+        raw_groups = []
     return IndexManifest(
         manifest_version=CURRENT_MANIFEST_VERSION,
         tool_version=str(data.get("tool_version", "")),
         git_head=str(git_head) if git_head else None,
+        shas_head=str(shas_head) if shas_head else None,
         full_fingerprint=str(data.get("full_fingerprint", "")),
         consolidated_at=str(data.get("consolidated_at", "")),
         pending=pending,
+        workspace_fingerprint=str(data.get("workspace_fingerprint", "") or ""),
+        workspace_packages={str(k): str(v) for k, v in raw_packages.items()},
+        workspace_aliases=[str(a) for a in raw_aliases],
+        workspace_entry_stems=[str(s) for s in raw_stems],
+        workspace_base_urls=[str(b) for b in raw_base_urls],
+        workspace_alias_groups=[
+            [str(p) for p in g] for g in raw_groups if isinstance(g, (list, tuple))
+        ],
     )
 
 

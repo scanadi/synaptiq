@@ -417,3 +417,55 @@ class TestScopedDiffBranches:
         result = diff_branches(ts_repo, "HEAD~1..HEAD")
         removed = {n.name for n in result.removed_nodes}
         assert "helper" in removed
+
+
+# ---------------------------------------------------------------------------
+# Object-literal members are not bare-name targets
+# ---------------------------------------------------------------------------
+
+
+def _two_commit_repo(repo: Path, base: dict[str, str], feat: dict[str, str]) -> Path:
+    _git(repo, "init", "-b", "main")
+    for files in (base, feat):
+        for rel, text in files.items():
+            path = repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "step")
+    return repo
+
+
+def test_scoped_diff_bare_call_skips_object_property(tmp_path: Path) -> None:
+    repo = _two_commit_repo(
+        tmp_path,
+        {"a.ts": "export function getX() { return 1; }\n"},
+        {
+            "router.ts": (
+                'import { getX } from "./a";\n'
+                "export const r = router({\n  getX: proc.query(async () => getX()),\n});\n"
+            ),
+            "b.ts": "export function useIt() {\n  return getX();\n}\n",
+        },
+    )
+    result = diff_branches(repo, "HEAD~1..HEAD")
+    pairs = {(rel.source, rel.target) for rel in result.added_relationships}
+    assert ("function:b.ts:useIt", "method:router.ts:r.getX") not in pairs
+    added = {n.id: n for n in result.added_nodes}
+    assert added["method:router.ts:r.getX"].properties["object_property"] is True
+
+
+def test_scoped_diff_bare_call_still_reaches_class_method(tmp_path: Path) -> None:
+    repo = _two_commit_repo(
+        tmp_path,
+        {"keep.ts": "export const k = 1;\n"},
+        {
+            "svc.ts": (
+                "export class Svc {\n  run() {\n    return 1;\n  }\n}\n"
+                "export function go() {\n  return run();\n}\n"
+            )
+        },
+    )
+    result = diff_branches(repo, "HEAD~1..HEAD")
+    pairs = {(rel.source, rel.target) for rel in result.added_relationships}
+    assert ("function:svc.ts:go", "method:svc.ts:Svc.run") in pairs

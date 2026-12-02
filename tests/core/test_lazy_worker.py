@@ -250,7 +250,7 @@ class TestEncodeAndStore:
 
         repo, data_dir, _ = indexed_repo
         monkeypatch.setattr(
-            lazy_worker, "_load_graph_and_previous", lambda db: (KnowledgeGraph(), {})
+            lazy_worker, "_load_graph_and_previous", lambda db: (KnowledgeGraph(), {}, None)
         )
         lazy_worker.run_lazy_embedding_worker(repo)
         state = lazy_worker.read_state(data_dir)
@@ -753,3 +753,99 @@ class TestSelfHeal:
         # The sentinel is left exactly as it was — the next analyze/worker run
         # picks it up, same as today's behaviour.
         assert lazy_worker.read_state(data_dir)["state"] == "deferred"
+
+
+class TestRefreshDuringStore:
+    """A refresh committing while the worker waits on the store lock.
+
+    The worker must notice the newer graph after its read-write open and encode
+    it, not store vectors for the graph it loaded before the refresh.
+    """
+
+    @pytest.mark.parametrize("bump_meta", [True, False], ids=["meta-bumped", "db-only"])
+    def test_refresh_during_store_wait_encodes_the_refreshed_graph(
+        self, indexed_repo, monkeypatch, bump_meta: bool
+    ) -> None:
+        from synaptiq.core.ingestion.pipeline import run_incremental, run_pipeline, write_meta
+        from synaptiq.core.storage.ladybug_backend import open_with_recovery
+
+        repo, data_dir, db_path = indexed_repo
+        # Enough files that a one-file refresh stays under the ratio gates.
+        for i in range(20):
+            (repo / "src" / f"f{i}.py").write_text(f"def fn{i}():\n    return {i}\n")
+        base = open_with_recovery(db_path, data_dir / "meta.json", build_fts_indexes=False)
+        _, result = run_pipeline(repo, base, full=True, skip_embeddings=True)
+        write_meta(data_dir, repo, result)
+        base.close()
+        monkeypatch.setattr(lazy_worker, "_STORE_RETRY_BACKOFF", (0.0,))
+        real_init = LadybugBackend.initialize
+        state = {"rw_opens": 0, "refreshing": False}
+
+        def first_rw_open_locked(self, path, *, read_only=False, _build_fts_indexes=True):
+            if not read_only and not state["refreshing"]:
+                state["rw_opens"] += 1
+                if state["rw_opens"] == 1:
+                    raise RuntimeError("Could not set lock on file: busy")
+            return real_init(self, path, read_only=read_only, _build_fts_indexes=_build_fts_indexes)
+
+        def refresh_while_waiting(_seconds: float) -> None:
+            if state["refreshing"] or state["rw_opens"] != 1:
+                return
+            state["refreshing"] = True
+            (repo / "src" / "main.py").write_text(
+                "def main():\n    return helper()\n\n\ndef helper():\n    return 42\n"
+                "\n\ndef brand_new():\n    return 7\n",
+                encoding="utf-8",
+            )
+            writer = LadybugBackend()
+            writer.initialize(db_path)
+            try:
+                outcome = run_incremental(repo, writer, tool_version="test")
+                assert not outcome.full_rebuild_required
+            finally:
+                writer.close()
+            if bump_meta:
+                meta = _read_meta(data_dir)
+                meta["last_indexed_at"] = "2099-03-01T00:00:00+00:00"
+                (data_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+            state["refreshing"] = False
+
+        monkeypatch.setattr(LadybugBackend, "initialize", first_rw_open_locked)
+        monkeypatch.setattr(lazy_worker.time, "sleep", refresh_while_waiting)
+
+        assert lazy_worker.run_lazy_embedding_worker(repo) == 0
+
+        storage = LadybugBackend()
+        real_init(storage, db_path, read_only=True)
+        try:
+            stored = storage.load_embeddings()
+        finally:
+            storage.close()
+        assert "function:src/main.py:brand_new" in stored, lazy_worker.read_state(data_dir)
+        assert lazy_worker.read_state(data_dir)["state"] == "complete"
+
+    def test_index_change_after_store_runs_another_round(self, indexed_repo, monkeypatch) -> None:
+        """meta moves on after the store but before the worker lock is released:
+        the refresh's own worker would find the lock held, so this one goes again."""
+        repo, data_dir, _ = indexed_repo
+        real_update = lazy_worker._update_meta_embeddings
+        real_load = lazy_worker._load_graph_and_previous
+        loads = {"n": 0}
+
+        def update_then_refresh(data_dir_arg, count, *, expect_anchor):
+            real_update(data_dir_arg, count, expect_anchor=expect_anchor)
+            if loads["n"] == 1:
+                meta = _read_meta(data_dir)
+                meta["last_indexed_at"] = "2099-04-01T00:00:00+00:00"
+                (data_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+        def counting_load(db_path):
+            loads["n"] += 1
+            return real_load(db_path)
+
+        monkeypatch.setattr(lazy_worker, "_update_meta_embeddings", update_then_refresh)
+        monkeypatch.setattr(lazy_worker, "_load_graph_and_previous", counting_load)
+
+        assert lazy_worker.run_lazy_embedding_worker(repo) == 0
+        assert loads["n"] == 2
+        assert lazy_worker.read_state(data_dir)["state"] == "complete"

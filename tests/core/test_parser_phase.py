@@ -848,3 +848,30 @@ class TestProcessParsingBothPaths:
         process_parsing(files, g_procs, max_workers=2)
 
         assert self._canonical(g_threads) == self._canonical(g_procs)
+
+
+class TestObjectPropertySymbols:
+    """Function-valued object properties become Method nodes."""
+
+    def test_duplicate_object_property_symbols_get_line_suffix(
+        self, graph: KnowledgeGraph
+    ) -> None:
+        code = (
+            "register({ run: () => first() });\n"
+            "register({ run: () => second() });\n"
+        )
+        process_parsing([_make_file_entry("src/app.ts", code, "typescript")], graph)
+
+        ids = sorted(n.id for n in graph.get_nodes_by_label(NodeLabel.METHOD))
+        assert ids == [
+            "method:src/app.ts:register.run",
+            "method:src/app.ts:register.run#L2",
+        ]
+
+    def test_symbol_properties_reach_the_node(self, graph: KnowledgeGraph) -> None:
+        code = "export const hooks = {\n  onEvent: async () => handle(),\n};\n"
+        process_parsing([_make_file_entry("src/app.ts", code, "typescript")], graph)
+
+        node = graph.get_node("method:src/app.ts:hooks.onEvent")
+        assert node is not None
+        assert node.properties == {"object_property": True, "escapes": True, "cols": [2, 31]}

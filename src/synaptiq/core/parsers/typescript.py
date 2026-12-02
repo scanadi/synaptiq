@@ -8,12 +8,15 @@ source files.
 
 from __future__ import annotations
 
+import re
+
 import tree_sitter_javascript as tsjavascript
 import tree_sitter_typescript as tstypescript
 from tree_sitter import Language, Node, Parser
 
 from synaptiq.core.parsers.base import (
     CallInfo,
+    DispatchCase,
     ImportInfo,
     LanguageParser,
     ParseResult,
@@ -21,6 +24,7 @@ from synaptiq.core.parsers.base import (
     TypeRef,
     VarTypeInfo,
 )
+from synaptiq.core.parsers.ts_dispatch import extract_ts_dispatch
 
 TS_LANGUAGE = Language(tstypescript.language_typescript())
 TSX_LANGUAGE = Language(tstypescript.language_tsx())
@@ -64,6 +68,331 @@ _CALLEE_WRAPPERS: frozenset[str] = frozenset(
     }
 )
 
+# Function-valued object properties.
+_FUNCTION_VALUE_TYPES: frozenset[str] = frozenset({"arrow_function", "function_expression"})
+
+# Nodes an object literal passes through unchanged on its way to its owner.
+_EXPRESSION_WRAPPERS: frozenset[str] = frozenset(
+    {
+        "parenthesized_expression",
+        "as_expression",
+        "satisfies_expression",
+        "non_null_expression",
+        "type_assertion",
+        "ternary_expression",
+    }
+)
+
+_IDENTIFIER_RE = re.compile(r"[A-Za-z_$][\w$]*")
+
+# Callees that take a callback but return data, so ``{ ids: rows.map(fn) }``
+# is a data property, not a function-valued one.
+_DATA_CALLEES: frozenset[str] = frozenset(
+    {
+        "map", "filter", "reduce", "reduceRight", "find", "findIndex", "findLast",
+        "findLastIndex", "some", "every", "flatMap", "forEach", "sort", "toSorted",
+        "from", "then", "catch", "finally", "useMemo", "computed",
+    }
+)
+
+# Wrappers peeled off a switch discriminant: `switch ((e as Event).type!)`.
+_DISPATCH_WRAPPERS: frozenset[str] = frozenset(
+    {
+        "parenthesized_expression",
+        "non_null_expression",
+        "as_expression",
+        "satisfies_expression",
+    }
+)
+
+
+def _unwrap_expression(node: Node) -> Node:
+    while node.type in _EXPRESSION_WRAPPERS and node.type != "ternary_expression":
+        inner = node.named_child(0)
+        if inner is None:
+            break
+        node = inner
+    return node
+
+
+def _callee_name(call: Node) -> str:
+    func = call.child_by_field_name("function")
+    while func is not None and func.type in _CALLEE_WRAPPERS:
+        func = func.named_child(0)
+    if func is None:
+        return ""
+    if func.type == "member_expression":
+        prop = func.child_by_field_name("property")
+        return prop.text.decode() if prop is not None else ""
+    return func.text.decode() if func.type == "identifier" else ""
+
+
+def _assignment_target_name(assignment: Node) -> str:
+    left = assignment.child_by_field_name("left")
+    if left is None:
+        return ""
+    if left.type == "member_expression":
+        prop = left.child_by_field_name("property")
+        return prop.text.decode() if prop is not None else ""
+    return left.text.decode() if left.type == "identifier" else ""
+
+
+def _call_result_owner(call: Node | None) -> str:
+    """Name the result of *call* is stored under, else the callee name.
+
+    Climbs the call chain (``router({...}).meta(x)``, ``await f({...})``) to
+    the expression that holds the result.
+    """
+    if call is None or call.type != "call_expression":
+        return ""
+    top = call
+    while top.parent is not None and (
+        top.parent.type in ("member_expression", "await_expression")
+        or top.parent.type in _EXPRESSION_WRAPPERS
+        or (
+            top.parent.type == "call_expression"
+            and top.parent.child_by_field_name("function") == top
+        )
+    ):
+        top = top.parent
+    holder = top.parent
+    if holder is not None:
+        if holder.type == "variable_declarator":
+            name_node = holder.child_by_field_name("name")
+            if name_node is not None and name_node.type == "identifier":
+                return name_node.text.decode()
+        elif holder.type == "pair":
+            key = holder.child_by_field_name("key")
+            if key is not None:
+                return key.text.decode()
+        elif holder.type == "assignment_expression":
+            name = _assignment_target_name(holder)
+            if name:
+                return name
+    return _callee_name(call)
+
+
+#: Transient SymbolInfo property: ``[name, scope_start, scope_end]`` of the
+#: variable holding the member's object, which escapes if that name is
+#: exported, passed, returned or assigned. Removed by
+#: :func:`_resolve_named_object_escapes`.
+_ESCAPES_BY_NAME = "_escapes_by_name"
+
+
+def _cols(node: Node) -> list[int]:
+    """``[start_col, end_col]``: lets line containment skip same-line calls outside *node*."""
+    return [node.start_point[1], node.end_point[1]]
+
+
+def _escape_properties(
+    owner: tuple[str, bool, tuple[str, int, int] | None] | None,
+) -> dict[str, object]:
+    if owner is None:
+        return {}
+    if owner[1]:
+        return {"escapes": True}
+    return {_ESCAPES_BY_NAME: list(owner[2])} if owner[2] else {}
+
+
+def _escaping_identifier(node: Node) -> bool:
+    """Whether identifier *node* hands its value out: a call argument, a
+    returned value, an assignment's right side, or an arrow's body."""
+    child, parent = node, node.parent
+    while parent is not None and parent.type in _EXPRESSION_WRAPPERS:
+        child, parent = parent, parent.parent
+    if parent is None:
+        return False
+    if parent.type in ("arguments", "return_statement"):
+        return True
+    if parent.type == "assignment_expression":
+        return parent.child_by_field_name("right") == child
+    if parent.type == "arrow_function":
+        return parent.child_by_field_name("body") == child
+    return False
+
+
+def _resolve_named_object_escapes(result: ParseResult, root: Node) -> None:
+    """``const api = {...}`` escapes by name too: ``export { api }`` /
+    ``export default api`` / ``module.exports = api`` anywhere, or
+    ``lib(api)`` / ``return api`` / ``x.y = api`` inside its declaring scope."""
+    pending = [s for s in result.symbols if _ESCAPES_BY_NAME in s.properties]
+    if not pending:
+        return
+    exported = set(result.exports)
+    names = {s.properties[_ESCAPES_BY_NAME][0] for s in pending}
+    uses: dict[str, list[int]] = {}
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type == "identifier":
+            name = node.text.decode()
+            if name in names and _escaping_identifier(node):
+                uses.setdefault(name, []).append(node.start_byte)
+        stack.extend(node.children)
+    for symbol in pending:
+        name, scope_start, scope_end = symbol.properties.pop(_ESCAPES_BY_NAME)
+        if name in exported or any(scope_start <= b < scope_end for b in uses.get(name, ())):
+            symbol.properties["escapes"] = True
+
+
+def _enclosing_function_name(node: Node) -> str:
+    """Name of the function *node* sits in (``function f``, ``const f = () =>``, method)."""
+    current: Node | None = node
+    while current is not None:
+        if current.type in ("function_declaration", "method_definition"):
+            name_node = current.child_by_field_name("name")
+            return name_node.text.decode() if name_node is not None else ""
+        if current.type in _FUNCTION_VALUE_TYPES:
+            parent = current.parent
+            if parent is not None and parent.type == "variable_declarator":
+                name_node = parent.child_by_field_name("name")
+                return name_node.text.decode() if name_node is not None else ""
+            if parent is not None and parent.type == "pair":
+                key = parent.child_by_field_name("key")
+                return key.text.decode() if key is not None else ""
+            return ""
+        current = current.parent
+    return ""
+
+
+_IDENTIFIER_KEY_RE = re.compile(r"[A-Za-z_$][\w$]*")
+
+
+def _subscript_key(index: Node | None) -> str:
+    """The key of ``obj["key"]`` when it is a plain identifier-shaped string, else ``""``."""
+    if index is None or index.type != "string":
+        return ""
+    parts = index.named_children
+    if len(parts) != 1 or parts[0].type != "string_fragment":
+        return ""
+    key = parts[0].text.decode()
+    return key if _IDENTIFIER_KEY_RE.fullmatch(key) else ""
+
+
+def _dispatch_path(node: Node) -> str:
+    """Normalized identifier/member-chain text of a switch value (``e.type``).
+
+    A string-literal subscript with an identifier-shaped key (``e["type"]``)
+    normalizes like the member access (``e.type``). Returns ``""`` for anything
+    else (calls, computed subscripts, literals): those switches get no labels.
+    """
+    while node.type in _DISPATCH_WRAPPERS and node.named_children:
+        node = node.named_children[0]
+    if node.type in ("identifier", "this"):
+        return node.text.decode()
+    if node.type == "subscript_expression":
+        obj = node.child_by_field_name("object")
+        index = node.child_by_field_name("index")
+        key = _subscript_key(index)
+        base = _dispatch_path(obj) if obj is not None and key else ""
+        if not base:
+            return ""
+        sep = "?." if node.child_by_field_name("optional_chain") is not None else "."
+        return f"{base}{sep}{key}"
+    if node.type != "member_expression":
+        return ""
+    obj = node.child_by_field_name("object")
+    prop = node.child_by_field_name("property")
+    if obj is None or prop is None or prop.type != "property_identifier":
+        return ""
+    base = _dispatch_path(obj)
+    if not base:
+        return ""
+    sep = "?." if node.child_by_field_name("optional_chain") is not None else "."
+    return f"{base}{sep}{prop.text.decode()}"
+
+
+def _case_body_terminates(statements: list[Node]) -> bool:
+    """True when a case body never falls through to the next case.
+
+    Syntactic only (see :func:`_statements_terminate`); anything not proven to
+    terminate counts as falling through, which can only add keys.
+    """
+    return _statements_terminate(statements, break_exits=True)
+
+
+def _statements_terminate(statements: list[Node], *, break_exits: bool) -> bool:
+    """Whether a statement list always leaves via its last statement."""
+    last = next((s for s in reversed(statements) if s.type != "comment"), None)
+    return last is not None and _statement_terminates(last, break_exits=break_exits)
+
+
+def _statement_terminates(node: Node, *, break_exits: bool) -> bool:
+    """Whether *node* never completes normally.
+
+    ``return``/``throw``/``continue`` always leave; ``break`` leaves the case
+    only when *break_exits* (inside a nested ``switch`` it just ends that
+    switch). A block terminates by its last statement; ``if`` when both
+    branches do; ``try`` when its ``finally`` does, or its body and ``catch``
+    both do; a nested ``switch`` when it has a ``default`` and every case
+    body terminates without ``break``. Anything else falls through.
+    """
+    ntype = node.type
+    if ntype in ("return_statement", "throw_statement", "continue_statement"):
+        return True
+    if ntype == "break_statement":
+        return break_exits
+    if ntype == "statement_block":
+        return _statements_terminate(node.named_children, break_exits=break_exits)
+    if ntype == "if_statement":
+        then = node.child_by_field_name("consequence")
+        alternative = node.child_by_field_name("alternative")
+        if then is None or alternative is None:
+            return False
+        branch = next((c for c in alternative.named_children if c.type != "comment"), None)
+        return (
+            _statement_terminates(then, break_exits=break_exits)
+            and branch is not None
+            and _statement_terminates(branch, break_exits=break_exits)
+        )
+    if ntype == "try_statement":
+        finalizer = node.child_by_field_name("finalizer")
+        final_body = finalizer.child_by_field_name("body") if finalizer is not None else None
+        if final_body is not None and _statement_terminates(final_body, break_exits=break_exits):
+            return True
+        body = node.child_by_field_name("body")
+        if body is None or not _statement_terminates(body, break_exits=break_exits):
+            return False
+        handler = node.child_by_field_name("handler")
+        if handler is None:
+            return True
+        handler_body = handler.child_by_field_name("body")
+        return handler_body is not None and _statement_terminates(
+            handler_body, break_exits=break_exits
+        )
+    if ntype == "switch_statement":
+        body = node.child_by_field_name("body")
+        if body is None:
+            return False
+        cases = [c for c in body.named_children if c.type in ("switch_case", "switch_default")]
+        if not cases or not any(c.type == "switch_default" for c in cases):
+            return False
+        for case in cases:
+            statements = case.children_by_field_name("body")
+            if not statements:
+                if case is cases[-1]:
+                    return False
+                continue  # stacked label: falls into the next body
+            if not _statements_terminate(statements, break_exits=False):
+                return False
+        return True
+    return False
+
+
+def _case_key(value: Node | None) -> str | None:
+    """The key of a plain string-literal case test, else ``None``.
+
+    Accepts ``"k"``, ``'k'`` and substitution-free template literals; escapes
+    and substitutions make the test non-literal.
+    """
+    if value is None or value.type not in ("string", "template_string"):
+        return None
+    parts = list(value.named_children)
+    if any(c.type != "string_fragment" for c in parts):
+        return None
+    return "".join(c.text.decode() for c in parts)
+
+
 class TypeScriptParser(LanguageParser):
     """Parse TypeScript, TSX, or JavaScript files via tree-sitter.
 
@@ -87,7 +416,75 @@ class TypeScriptParser(LanguageParser):
 
         result = ParseResult()
         self._walk(tree.root_node, content, result)
+        self._add_import_then_export_reexports(tree.root_node, result)
+        _resolve_named_object_escapes(result, tree.root_node)
+        extract_ts_dispatch(tree.root_node, result)
         return result
+
+    def _add_import_then_export_reexports(self, root: Node, result: ParseResult) -> None:
+        """Treat ``import { x } from "./a"; export { x }`` as ``export { x } from "./a"``.
+
+        A source-less ``export { ... }`` naming an imported binding re-exports
+        it, so emit an ``is_reexport`` import for barrel following. Bindings
+        come from the top-level import statements (local name -> module and
+        imported name); namespace imports are skipped (not a symbol).
+        """
+        bindings: dict[str, tuple[str, str]] = {}
+        exported: list[tuple[str, str]] = []
+        for stmt in root.children:
+            if stmt.type == "import_statement":
+                source_node = stmt.child_by_field_name("source")
+                module = self._string_value(source_node) if source_node is not None else ""
+                if not module:
+                    continue
+                for clause in stmt.children:
+                    if clause.type != "import_clause":
+                        continue
+                    for part in clause.children:
+                        if part.type == "identifier":
+                            # Default import: matched by local name, as calls do.
+                            bindings[part.text.decode()] = (module, part.text.decode())
+                        elif part.type == "named_imports":
+                            for spec in part.children:
+                                if spec.type != "import_specifier":
+                                    continue
+                                name_node = spec.child_by_field_name("name")
+                                if name_node is None:
+                                    continue
+                                alias_node = spec.child_by_field_name("alias")
+                                local = (alias_node or name_node).text.decode()
+                                bindings[local] = (module, name_node.text.decode())
+            elif stmt.type == "export_statement" and stmt.child_by_field_name("source") is None:
+                for clause in stmt.children:
+                    if clause.type != "export_clause":
+                        continue
+                    for spec in clause.children:
+                        if spec.type != "export_specifier":
+                            continue
+                        name_node = spec.child_by_field_name("name")
+                        if name_node is None:
+                            continue
+                        alias_node = spec.child_by_field_name("alias")
+                        local = name_node.text.decode()
+                        exported.append((local, (alias_node or name_node).text.decode()))
+
+        by_module: dict[str, list[str]] = {}
+        for local, as_name in exported:
+            binding = bindings.get(local)
+            if binding is None:
+                continue
+            module, imported = binding
+            entry = as_name if as_name == imported else f"{as_name}={imported}"
+            by_module.setdefault(module, []).append(entry)
+        for module, names in by_module.items():
+            result.imports.append(
+                ImportInfo(
+                    module=module,
+                    names=names,
+                    is_relative=module.startswith("."),
+                    is_reexport=True,
+                )
+            )
 
     def _walk(self, node: Node, source: str, result: ParseResult) -> None:
         """Walk the tree recursively, dispatching on node type.
@@ -115,6 +512,8 @@ class TypeScriptParser(LanguageParser):
             self._extract_call(node, source, result)
         elif ntype == "new_expression":
             self._extract_new_expression(node, source, result)
+        elif ntype == "switch_statement":
+            self._extract_dispatch_cases(node, result)
         elif ntype == "expression_statement":
             self._maybe_extract_module_exports(node, source, result)
         elif ntype == "method_definition":
@@ -127,13 +526,16 @@ class TypeScriptParser(LanguageParser):
             self._extract_jsx_expression_references(node, source, result)
         elif ntype == "pair":
             self._extract_object_property_callback(node, source, result)
+            self._extract_object_property_function(node, result)
         elif ntype == "shorthand_property_identifier":
             # { handleClick } is shorthand for { handleClick: handleClick }.
             # Plain data objects ({ id, name }) produce the same node type,
             # so mark as weak — only high-confidence resolution links it.
             name = node.text.decode()
             line = node.start_point[0] + 1
-            result.calls.append(CallInfo(name=name, line=line, is_weak_ref=True))
+            result.calls.append(
+                CallInfo(name=name, line=line, column=node.start_point[1], is_weak_ref=True)
+            )
 
         for child in node.children:
             self._walk(child, source, result)
@@ -184,17 +586,34 @@ class TypeScriptParser(LanguageParser):
                     if child.type == "export_clause":
                         for spec in child.children:
                             if spec.type == "export_specifier":
-                                name_node = spec.child_by_field_name("name")
-                                if name_node is not None:
-                                    names.append(name_node.text.decode())
+                                name = self._reexport_name(spec)
+                                if name:
+                                    names.append(name)
                 # export * from '...' has no export_clause — wildcard re-export
                 result.imports.append(
                     ImportInfo(
                         module=module_str,
                         names=names,
                         is_relative=module_str.startswith("."),
+                        is_reexport=True,
                     )
                 )
+
+    @staticmethod
+    def _reexport_name(spec: Node) -> str:
+        """Re-export entry for one ``export_specifier``: ``b=a`` for ``a as b``.
+
+        The exported name comes first because that is what an importer asks
+        the barrel for; ``a`` is the name to look up in the re-exported module.
+        """
+        name_node = spec.child_by_field_name("name")
+        if name_node is None:
+            return ""
+        local = name_node.text.decode()
+        alias_node = spec.child_by_field_name("alias")
+        if alias_node is None or alias_node.text.decode() == local:
+            return local
+        return f"{alias_node.text.decode()}={local}"
 
     def _maybe_extract_module_exports(
         self, node: Node, source: str, result: ParseResult
@@ -265,6 +684,7 @@ class TypeScriptParser(LanguageParser):
 
         signature = self._build_function_signature(node, name)
 
+        owner = self._object_owner(node.parent) if node.parent.type == "object" else None
         result.symbols.append(
             SymbolInfo(
                 name=name,
@@ -274,6 +694,10 @@ class TypeScriptParser(LanguageParser):
                 content=content,
                 signature=signature,
                 class_name=class_name,
+                properties={
+                    **_escape_properties(owner),
+                    **({"cols": _cols(node)} if node.parent.type == "object" else {}),
+                },
             )
         )
 
@@ -503,7 +927,9 @@ class TypeScriptParser(LanguageParser):
                         if spec.type == "import_specifier":
                             name_node = spec.child_by_field_name("name")
                             if name_node is not None:
-                                names.append(name_node.text.decode())
+                                # ``a as b`` -> ``b=a`` (local name first, as
+                                # calls use it), like aliased re-exports.
+                                names.append(self._reexport_name(spec))
                 elif clause_child.type == "namespace_import":
                     # import * as utils from '...'
                     for ns_child in clause_child.children:
@@ -535,6 +961,7 @@ class TypeScriptParser(LanguageParser):
             return
 
         line = node.start_point[0] + 1
+        column = node.start_point[1]
         arguments = self._extract_identifier_arguments(node)
 
         if func_node.type == "member_expression":
@@ -546,6 +973,7 @@ class TypeScriptParser(LanguageParser):
                     CallInfo(
                         name=prop_node.text.decode(),
                         line=line,
+                        column=column,
                         receiver=receiver,
                         arguments=arguments,
                     )
@@ -569,7 +997,9 @@ class TypeScriptParser(LanguageParser):
             name = func_node.text.decode()
             # Skip require() since it's handled as an import.
             if name != "require":
-                result.calls.append(CallInfo(name=name, line=line, arguments=arguments))
+                result.calls.append(
+                    CallInfo(name=name, line=line, arguments=arguments, column=column)
+                )
 
     def _extract_new_expression(
         self, node: Node, source: str, result: ParseResult
@@ -580,6 +1010,7 @@ class TypeScriptParser(LanguageParser):
             return
 
         line = node.start_point[0] + 1
+        column = node.start_point[1]
         arguments = self._extract_identifier_arguments(node)
 
         if constructor_node.type == "identifier":
@@ -587,6 +1018,7 @@ class TypeScriptParser(LanguageParser):
                 CallInfo(
                     name=constructor_node.text.decode(),
                     line=line,
+                    column=column,
                     arguments=arguments,
                 )
             )
@@ -599,10 +1031,59 @@ class TypeScriptParser(LanguageParser):
                     CallInfo(
                         name=prop_node.text.decode(),
                         line=line,
+                        column=column,
                         receiver=receiver,
                         arguments=arguments,
                     )
                 )
+
+    def _extract_dispatch_cases(self, node: Node, result: ParseResult) -> None:
+        """Record each string-keyed case body of a ``switch`` as a DispatchCase.
+
+        Stacked empty cases pass their keys on to the next body, and so does a
+        body that can fall through (it does not end in ``break``/``return``/
+        ``throw``/``continue``), following JS semantics; ``default:`` and
+        non-string cases add no key but mark the group ``also_unkeyed``.
+        Nested switches are visited by ``_walk`` on their own.
+        """
+        value = node.child_by_field_name("value")
+        body = node.child_by_field_name("body")
+        discriminant = _dispatch_path(value) if value is not None else ""
+        if not discriminant or body is None:
+            return
+        prop = discriminant.rsplit(".", 1)[1] if "." in discriminant else ""
+        keys: list[str] = []
+        unkeyed = False
+        for case in body.named_children:
+            if case.type == "switch_default":
+                unkeyed = True
+            elif case.type == "switch_case":
+                key = _case_key(case.child_by_field_name("value"))
+                if key is None:
+                    unkeyed = True
+                else:
+                    keys.append(key)
+            else:
+                continue
+            statements = case.children_by_field_name("body")
+            if not statements:
+                continue
+            if keys:
+                result.dispatch_cases.append(
+                    DispatchCase(
+                        discriminant=discriminant,
+                        prop=prop,
+                        keys=sorted(set(keys)),
+                        start_line=case.start_point[0] + 1,
+                        end_line=case.end_point[0] + 1,
+                        also_unkeyed=unkeyed,
+                        start_col=case.start_point[1],
+                        end_col=case.end_point[1],
+                    )
+                )
+            if _case_body_terminates(statements):
+                keys = []
+                unkeyed = False
 
     def _extract_jsx_reference(
         self, node: Node, source: str, result: ParseResult
@@ -616,7 +1097,7 @@ class TypeScriptParser(LanguageParser):
                 name = child.text.decode()
                 if name[0].isupper():  # React components are PascalCase
                     line = node.start_point[0] + 1
-                    result.calls.append(CallInfo(name=name, line=line))
+                    result.calls.append(CallInfo(name=name, line=line, column=node.start_point[1]))
                 break
             elif child.type == "member_expression":
                 # e.g., <motion.div> or <Foo.Bar>
@@ -626,7 +1107,7 @@ class TypeScriptParser(LanguageParser):
                     line = node.start_point[0] + 1
                     result.calls.append(CallInfo(
                         name=prop.text.decode(),
-                        line=line,
+                        line=line, column=node.start_point[1],
                         receiver=obj.text.decode(),
                     ))
                 break
@@ -644,7 +1125,7 @@ class TypeScriptParser(LanguageParser):
                 name = child.text.decode()
                 if not name[0].isupper() and not name.startswith("_"):
                     line = node.start_point[0] + 1
-                    result.calls.append(CallInfo(name=name, line=line))
+                    result.calls.append(CallInfo(name=name, line=line, column=node.start_point[1]))
             elif child.type == "member_expression":
                 obj = child.child_by_field_name("object")
                 prop = child.child_by_field_name("property")
@@ -652,7 +1133,7 @@ class TypeScriptParser(LanguageParser):
                     line = node.start_point[0] + 1
                     result.calls.append(CallInfo(
                         name=prop.text.decode(),
-                        line=line,
+                        line=line, column=node.start_point[1],
                         receiver=obj.text.decode(),
                     ))
             elif child.type == "ternary_expression":
@@ -663,7 +1144,9 @@ class TypeScriptParser(LanguageParser):
                     if branch is not None and branch.type == "identifier":
                         name = branch.text.decode()
                         line = branch.start_point[0] + 1
-                        result.calls.append(CallInfo(name=name, line=line))
+                        result.calls.append(
+                            CallInfo(name=name, line=line, column=branch.start_point[1])
+                        )
 
     def _extract_object_property_callback(
         self, node: Node, source: str, result: ParseResult
@@ -677,7 +1160,148 @@ class TypeScriptParser(LanguageParser):
         if value_node.type == "identifier":
             name = value_node.text.decode()
             line = node.start_point[0] + 1
-            result.calls.append(CallInfo(name=name, line=line))
+            result.calls.append(CallInfo(name=name, line=line, column=node.start_point[1]))
+
+    def _extract_object_property_function(self, node: Node, result: ParseResult) -> None:
+        """Make ``{ key: () => {} }`` / ``{ key: builder.query(fn) }`` a method symbol.
+
+        The method is named by the key and owned by :meth:`_object_owner`.
+        Properties of objects inside an array (scenario lists, middleware
+        arrays) are skipped: they are reached by index or by a string id,
+        never by name.
+        """
+        key_node = node.child_by_field_name("key")
+        value_node = node.child_by_field_name("value")
+        obj = node.parent
+        if key_node is None or value_node is None or obj is None or obj.type != "object":
+            return
+        func_node = self._property_function_value(value_node)
+        if func_node is None:
+            return
+        name = self._property_key_name(key_node)
+        if not name:
+            return
+        owner = self._object_owner(obj)
+        if owner is None:
+            return
+        properties: dict[str, object] = {
+            "object_property": True,
+            **_escape_properties(owner),
+            "cols": _cols(node),
+        }
+
+        result.symbols.append(
+            SymbolInfo(
+                name=name,
+                kind="method",
+                start_line=node.start_point[0] + 1,
+                end_line=node.end_point[0] + 1,
+                content=node.text.decode(),
+                signature=self._build_function_signature(func_node, name),
+                class_name=self._find_parent_class_name(node),
+                properties=properties,
+            )
+        )
+        self._extract_function_types(func_node, name, result)
+
+    @staticmethod
+    def _property_function_value(value_node: Node) -> Node | None:
+        """Return the function a property value defines, or ``None``.
+
+        Accepts an arrow / function expression, or a call (chain) whose last
+        argument is one, e.g. ``protectedProcedure.input(s).query(async () => {})``.
+        """
+        value_node = _unwrap_expression(value_node)
+        if value_node.type in _FUNCTION_VALUE_TYPES:
+            return value_node
+        if value_node.type != "call_expression" or _callee_name(value_node) in _DATA_CALLEES:
+            return None
+        args = value_node.child_by_field_name("arguments")
+        if args is None or args.named_child_count == 0:
+            return None
+        last = _unwrap_expression(args.named_children[-1])
+        return last if last.type in _FUNCTION_VALUE_TYPES else None
+
+    @staticmethod
+    def _property_key_name(key_node: Node) -> str:
+        """Return an identifier-like property key, or ``""`` (computed / odd keys)."""
+        if key_node.type == "property_identifier":
+            return key_node.text.decode()
+        if key_node.type == "string":
+            text = TypeScriptParser._string_value(key_node)
+            if _IDENTIFIER_RE.fullmatch(text):
+                return text
+        return ""
+
+    @staticmethod
+    def _object_owner(obj: Node) -> tuple[str, bool, tuple[str, int, int] | None] | None:
+        """Return ``(owner, escapes, variable)`` for an object literal, ``None`` inside an array.
+
+        The owner is the nearest name the object is reachable by: the
+        enclosing pair key, the declared variable (also when the object is an
+        argument of a call whose result is assigned: ``const r = router({...})``
+        is owned by ``r``), the assignment target, the enclosing function for a
+        returned object, or else the callee. ``owner_name`` may be ``""``.
+
+        The object *escapes* when it leaves its scope: passed as an argument,
+        returned, exported, or assigned to something. Escaping objects' function
+        properties are dispatched by whatever receives them. ``variable`` is
+        ``(name, scope_start, scope_end)`` for the non-exported variable holding
+        the outermost object (``None`` if none): it escapes too when exported by
+        name, or passed, returned or assigned by name inside its scope.
+        """
+        owner: str | None = None
+        current = obj
+        while True:
+            parent = current.parent
+            while parent is not None and parent.type in _EXPRESSION_WRAPPERS:
+                current, parent = parent, parent.parent
+            if parent is None:
+                return owner or "", False, None
+            ptype = parent.type
+            if ptype == "array":
+                return None
+            if ptype == "pair":
+                if owner is None:
+                    key = parent.child_by_field_name("key")
+                    owner = key.text.decode() if key is not None else ""
+                outer = parent.parent
+                if outer is None or outer.type != "object":
+                    return owner, False, None
+                # Keep walking: escape (and array membership) is decided by
+                # the outermost object literal.
+                current = outer
+                continue
+            if ptype == "variable_declarator":
+                name_node = parent.child_by_field_name("name")
+                if owner is None:
+                    owner = name_node.text.decode() if name_node is not None else ""
+                declaration = parent.parent
+                exported = (
+                    declaration is not None
+                    and declaration.parent is not None
+                    and declaration.parent.type == "export_statement"
+                )
+                variable = None
+                if not exported and name_node is not None and declaration is not None:
+                    scope = declaration.parent or declaration
+                    variable = (name_node.text.decode(), scope.start_byte, scope.end_byte)
+                return owner, exported, variable
+            if ptype == "arguments":
+                if owner is None:
+                    owner = _call_result_owner(parent.parent)
+                return owner, True, None
+            if ptype in ("return_statement", "arrow_function"):
+                if owner is None:
+                    owner = _enclosing_function_name(parent)
+                return owner, True, None
+            if ptype == "assignment_expression":
+                if owner is None:
+                    owner = _assignment_target_name(parent)
+                return owner, True, None
+            if ptype == "export_statement":
+                return owner or "default", True, None
+            return owner or "", False, None
 
     @staticmethod
     def _extract_identifier_arguments(call_node: Node) -> list[str]:
@@ -825,8 +1449,14 @@ class TypeScriptParser(LanguageParser):
 
         Handles both ``class Foo { method() {} }`` and the common TS/JS
         pattern ``const Foo = { method() {} }`` where an object literal
-        acts as a class-like namespace.
+        acts as a class-like namespace.  Members of any other object literal
+        (call argument, returned, nested under a key) are named by
+        :meth:`_object_owner`.
         """
+        if node.parent is not None and node.parent.type == "object":
+            owner = TypeScriptParser._object_owner(node.parent)
+            if owner is not None and owner[0]:
+                return owner[0]
         current = node.parent
         while current is not None:
             if current.type == "class_declaration":

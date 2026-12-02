@@ -209,6 +209,157 @@ def test_consolidation_gate_forces_full(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# git HEAD moves: incremental, coupling marked stale
+# ---------------------------------------------------------------------------
+
+
+_COUPLED = (
+    ("file:pkg/service.py:", "file:pkg/report.py:"),
+    ("file:pkg/f3.py:", "file:pkg/report.py:"),
+)
+
+
+def _coupled_index(root, tmp_path, name: str) -> LadybugBackend:
+    """Like :func:`_full_index` but with COUPLED_WITH edges: one between two files
+    the test never edits, one from ``pkg/f3.py`` (the file it edits), so an apply
+    that dropped coupling would show."""
+    from synaptiq.core.graph.model import GraphRelationship
+
+    backend = LadybugBackend()
+    backend.initialize(tmp_path / name)
+    graph, _ = run_pipeline(root, None, skip_embeddings=True)
+    for a, b in _COUPLED:
+        assert graph.get_node(a) is not None and graph.get_node(b) is not None
+        graph.add_relationship(
+            GraphRelationship(
+                id=f"coupled:{a}->{b}",
+                type=RelType.COUPLED_WITH,
+                source=a,
+                target=b,
+                properties={"strength": 0.9, "co_changes": 3},
+            )
+        )
+    backend.bulk_load(graph)
+    stamp_full_manifest(backend, graph, tool_version="test", git_head="head0")
+    return backend
+
+
+def test_git_head_moved_applies_incremental_and_marks_coupling_stale(tmp_path):
+    """A HEAD move with a small change applies incrementally: git_head keeps the
+    coupling baseline, coupling_stale is set, and COUPLED_WITH survives."""
+    root = _repo(tmp_path, _base_files())
+    backend = _coupled_index(root, tmp_path, "head_db")
+    try:
+        _write(root, "pkg/f3.py", "def fn3():\n    return 3  # c\n")
+        outcome = run_incremental(root, backend, tool_version="test", git_head="head1", now=None)
+        assert not outcome.full_rebuild_required
+        assert outcome.reason == REASON_INCREMENTAL
+        assert outcome.changed_files == 1
+
+        man = backend.read_manifest()
+        assert man.index.git_head == "head0"  # the HEAD coupling was computed at
+        assert man.index.pending.coupling_stale
+        assert man.index.pending.hnsw_dirty
+        coupled = _edges(backend.load_graph(), RelType.COUPLED_WITH)
+        assert coupled == set(_COUPLED)
+
+        # Sticky: a later apply back at the baseline head does not clear it.
+        _write(root, "pkg/f4.py", "def fn4():\n    return 4  # d\n")
+        run_incremental(root, backend, tool_version="test", git_head="head0", now=None)
+        assert backend.read_manifest().index.pending.coupling_stale
+    finally:
+        backend.close()
+
+
+def test_git_head_moved_without_file_change_stays_incremental(tmp_path):
+    """A commit with no index-visible change (e.g. docs only) is a no-op apply:
+    coupling is marked stale, the other counters and flags are untouched."""
+    root = _repo(tmp_path, _base_files())
+    backend = _full_index(root, tmp_path, "noop_db")
+    try:
+        outcome = run_incremental(root, backend, tool_version="test", git_head="head1")
+        assert not outcome.full_rebuild_required
+        assert outcome.changed_files == 0
+        pending = backend.read_manifest().index.pending
+        assert pending.coupling_stale
+        assert pending.applies_since_consolidation == 0
+        assert not (pending.fts_dirty or pending.hnsw_dirty or pending.community_dirty)
+    finally:
+        backend.close()
+
+
+def test_fts_tracks_incremental_apply(tmp_path):
+    """LadybugDB keeps its FTS indexes current on the apply's writes, so
+    BM25 search sees added / renamed / edited symbols with no rebuild, and the
+    apply does not flag the search index dirty."""
+    root = _repo(tmp_path, _base_files())
+    backend = _full_index(root, tmp_path, "fts_db")
+
+    def hits(q):
+        return {r.node_id for r in backend.fts_search(q, 10)}
+
+    try:
+        _write(
+            root,
+            "pkg/f6.py",
+            "def fn6():\n    return 6\n\n\ndef zanzibar_quokka():\n    return 0\n",
+        )
+        run_incremental(root, backend, tool_version="test")
+        assert "function:pkg/f6.py:zanzibar_quokka" in hits("zanzibar_quokka")
+        assert not backend.read_manifest().index.pending.fts_dirty
+
+        _write(
+            root,
+            "pkg/f6.py",
+            "def fn6():\n    return 6  # marmoset_token\n\n\n"
+            "def wombat_platypus():\n    return 0\n",
+        )
+        run_incremental(root, backend, tool_version="test")
+        assert hits("zanzibar_quokka") == set()
+        assert "function:pkg/f6.py:wombat_platypus" in hits("wombat_platypus")
+        assert "function:pkg/f6.py:fn6" in hits("marmoset_token")
+    finally:
+        backend.close()
+
+
+def test_apply_clears_legacy_fts_dirty(tmp_path):
+    """A manifest from an older build carrying fts_dirty=True is cleared by the
+    next apply, with or without a file change."""
+    root = _repo(tmp_path, _base_files())
+    backend = _full_index(root, tmp_path, "legacy_fts_db")
+    try:
+        for edit in (False, True):
+            man = backend.read_manifest()
+            man.index.pending.fts_dirty = True
+            backend.write_manifest(man)
+            if edit:
+                _write(root, "pkg/f7.py", "def fn7():\n    return 7  # g\n")
+            run_incremental(root, backend, tool_version="test")
+            assert not backend.read_manifest().index.pending.fts_dirty
+    finally:
+        backend.close()
+
+
+def test_full_stamp_clears_coupling_stale(tmp_path):
+    """Only a full build clears coupling staleness (fresh manifest at the new HEAD)."""
+    root = _repo(tmp_path, _base_files())
+    backend = _full_index(root, tmp_path, "clear_db")
+    try:
+        _write(root, "pkg/f5.py", "def fn5():\n    return 5  # e\n")
+        run_incremental(root, backend, tool_version="test", git_head="head1")
+        assert backend.read_manifest().index.pending.coupling_stale
+
+        graph, _ = run_pipeline(root, None, skip_embeddings=True)
+        backend.bulk_load(graph)
+        stamp_full_manifest(backend, graph, tool_version="test", git_head="head1")
+        man = backend.read_manifest()
+        assert man.index.git_head == "head1"
+        assert not man.index.pending.coupling_stale
+    finally:
+        backend.close()
+
+
+# ---------------------------------------------------------------------------
 # Manifest carry-forward across repeated incremental applies
 # ---------------------------------------------------------------------------
 
@@ -233,7 +384,7 @@ def test_repeated_incremental_keeps_manifest_complete(tmp_path):
         # pending accumulated across BOTH applies.
         assert man.index.pending.applies_since_consolidation == 2
         assert man.index.pending.changed_files == 2
-        assert man.index.pending.fts_dirty and man.index.pending.hnsw_dirty
+        assert man.index.pending.hnsw_dirty and not man.index.pending.fts_dirty
     finally:
         backend.close()
 

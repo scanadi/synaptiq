@@ -1107,3 +1107,121 @@ def test_ruby_macro_prefixes_stay_in_sync_with_parser():
     from synaptiq.core.parsers.ruby_lang import _SYMBOL_RECORDING_METHODS
 
     assert set(_RUBY_MACRO_PREFIXES) == set(_SYMBOL_RECORDING_METHODS)
+
+
+# ---------------------------------------------------------------------------
+# Function-valued object properties
+# ---------------------------------------------------------------------------
+
+
+def _pipeline_graph(tmp_path, files: dict[str, str]) -> KnowledgeGraph:
+    from synaptiq.core.ingestion.pipeline import run_pipeline
+
+    for rel, text in files.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    graph, _ = run_pipeline(tmp_path, None, skip_embeddings=True)
+    return graph
+
+
+def test_dispatched_object_property_method_not_dead(tmp_path) -> None:
+    """Escaping objects' function properties are framework-dispatched, not dead."""
+    graph = _pipeline_graph(
+        tmp_path,
+        {
+            "src/plugin.ts": (
+                "export function createPlugin() {\n"
+                "  return lib({\n"
+                "    onEvent: async (e) => {\n"
+                "      await handle(e);\n"
+                "    },\n"
+                "  });\n"
+                "}\n"
+                "function lib(o: unknown) { return o; }\n"
+                "async function handle(e: unknown) { return e; }\n"
+                "const local = {\n"
+                "  unused: () => handle(1),\n"
+                "};\n"
+            ),
+        },
+    )
+    on_event = graph.get_node("method:src/plugin.ts:lib.onEvent")
+    assert on_event is not None and on_event.is_dead is False
+    # A non-escaping, unreferenced object keeps its dead property.
+    unused = graph.get_node("method:src/plugin.ts:local.unused")
+    assert unused is not None and unused.is_dead is True
+
+
+def test_object_escaping_by_name_members_not_dead(tmp_path) -> None:
+    """``lib(x)`` / ``return x`` in the declaring scope make ``x``'s members escape."""
+    graph = _pipeline_graph(
+        tmp_path,
+        {
+            "src/h.ts": (
+                "const handlers = {\n  onEvent: async () => work(),\n};\nlib(handlers);\n"
+                "export function make() {\n"
+                "  const api = { nested: { get: () => work() } };\n"
+                "  return api;\n"
+                "}\n"
+                "function lib(x: unknown) { return x; }\nfunction work() { return 1; }\n"
+                "const local = {\n  unused: () => work(),\n};\n"
+            ),
+        },
+    )
+    calls = {
+        (r.source, r.target): r.properties for r in graph.get_relationships_by_type(RelType.CALLS)
+    }
+    on_event = "method:src/h.ts:handlers.onEvent"
+    assert graph.get_node(on_event).is_dead is False
+    assert calls[("file:src/h.ts:", on_event)]["role"] == "register"
+    get = "method:src/h.ts:nested.get"
+    assert calls[("function:src/h.ts:make", get)]["role"] == "register"
+    assert graph.get_node("method:src/h.ts:local.unused").is_dead is True
+
+
+def test_object_exported_by_name_members_not_dead(tmp_path) -> None:
+    """``export { api }`` / ``export default`` / ``module.exports`` by name also escape."""
+    graph = _pipeline_graph(
+        tmp_path,
+        {
+            "src/a.ts": (
+                "const api = {\n  get: () => work(),\n  nested: { put() { return 1; } },\n};\n"
+                "function work() { return 1; }\nexport { api };\n"
+            ),
+            "src/b.ts": "const svc = {\n  run: async () => work(),\n};\nexport default svc;\n",
+            "src/c.js": "const h = {\n  handler: async () => go(),\n};\nmodule.exports = h;\n",
+        },
+    )
+    for node_id in (
+        "method:src/a.ts:api.get",
+        "method:src/a.ts:nested.put",
+        "method:src/b.ts:svc.run",
+        "method:src/c.js:h.handler",
+    ):
+        node = graph.get_node(node_id)
+        assert node is not None, node_id
+        assert node.is_dead is False, node_id
+        assert graph.has_incoming(node_id, RelType.CALLS), node_id
+
+
+def test_object_property_symbols_do_not_add_dead_code(tmp_path) -> None:
+    """The fixture file set has no dead code, before (14 symbols) and after object methods."""
+    import shutil
+    from pathlib import Path
+
+    from synaptiq.core.ingestion.pipeline import run_pipeline
+
+    fixture = Path(__file__).resolve().parents[1] / "fixtures" / "ts_object_properties"
+    repo = tmp_path / "repo"
+    shutil.copytree(fixture, repo)
+    graph, _ = run_pipeline(repo, None, skip_embeddings=True)
+
+    symbols = [
+        n
+        for label in (NodeLabel.FUNCTION, NodeLabel.METHOD, NodeLabel.CLASS)
+        for n in graph.get_nodes_by_label(label)
+    ]
+    assert len(symbols) == 19
+    assert [n.id for n in symbols if n.is_dead] == []
+    assert not any(n.name == "run" for n in symbols)

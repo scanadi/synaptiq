@@ -13,6 +13,7 @@ import bisect
 import logging
 import re
 
+from synaptiq.core.graph.edge_roles import ROLE_REST
 from synaptiq.core.graph.graph import KnowledgeGraph
 from synaptiq.core.graph.model import GraphRelationship, RelType
 from synaptiq.core.parsers.base import EndpointInfo, HttpCallInfo
@@ -521,60 +522,15 @@ def _candidate_endpoints(
 # ------------------------------------------------------------------
 
 
-def process_rest_linking(
-    parse_data_list: list,
+def build_symbol_line_index(
     graph: KnowledgeGraph,
-) -> int:
-    """Create CALLS edges between REST endpoints and HTTP client calls.
+) -> tuple[dict[str, list[tuple[int, int, str]]], dict[tuple[str, str], str]]:
+    """Per-file ``(start, end, id)`` lists and the ``(file, name) -> id`` map.
 
-    Parameters
-    ----------
-    parse_data_list:
-        List of FileParseData objects from the parser phase.
-    graph:
-        The knowledge graph to add edges to.
-
-    Returns
-    -------
-    int
-        Number of REST linking edges created.
+    ``(file_path, symbol_name) -> node_id`` is first-occurrence-wins in
+    ``graph.iter_nodes()`` order, which :func:`_find_endpoint_handler` relies on.
     """
-    # Collect endpoints and HTTP calls from all files.
-    all_endpoints: list[tuple[EndpointInfo, str]] = []  # (endpoint, file_path)
-    all_http_calls: list[tuple[HttpCallInfo, str]] = []  # (call, file_path)
-
-    for fpd in parse_data_list:
-        file_path = fpd.file_path
-        language = _detect_language(file_path)
-        if not language:
-            continue
-
-        # Use endpoints/http_calls from ParseResult if populated.
-        if hasattr(fpd, "parse_result"):
-            pr = fpd.parse_result
-            if hasattr(pr, "endpoints"):
-                for ep in pr.endpoints:
-                    all_endpoints.append((ep, file_path))
-            if hasattr(pr, "http_calls"):
-                for hc in pr.http_calls:
-                    all_http_calls.append((hc, file_path))
-
-        # Supplementary regex-based extraction from source.
-        if hasattr(fpd, "content") and fpd.content:
-            eps, hcs = extract_rest_info_from_source(fpd.content, file_path, language)
-            for ep in eps:
-                all_endpoints.append((ep, file_path))
-            for hc in hcs:
-                all_http_calls.append((hc, file_path))
-
-    if not all_endpoints or not all_http_calls:
-        return 0
-
-    # Build per-file node index to avoid linear scans.
     file_node_index: dict[str, list[tuple[int, int, str]]] = {}
-    # (file_path, symbol_name) -> node_id, first-occurrence-wins in
-    # graph.iter_nodes() order — replaces the full node scan that used to
-    # run inside _find_endpoint_handler for every candidate match.
     handler_by_file_name: dict[tuple[str, str], str] = {}
     for node in graph.iter_nodes():
         if node.start_line > 0 and node.file_path:
@@ -584,68 +540,132 @@ def process_rest_linking(
         key = (node.file_path, node.name)
         if key not in handler_by_file_name:
             handler_by_file_name[key] = node.id
+    return file_node_index, handler_by_file_name
+
+
+def rest_link_facts(
+    fpd,
+    file_node_index: dict[str, list[tuple[int, int, str]]],
+    handler_by_file_name: dict[tuple[str, str], str],
+) -> dict[str, list[list[str]]]:
+    """The file-local REST facts of one parsed file.
+
+    ``rest_endpoints`` rows are ``[url_pattern, http_method, handler_id]`` and
+    ``rest_calls`` rows ``[url, http_method, caller_id]``; sites whose symbol
+    cannot be found are dropped. Pure per file, so a re-parse of this file alone
+    refreshes them (see :mod:`synaptiq.core.ingestion.cross_file_links`).
+    """
+    file_path = fpd.file_path
+    language = _detect_language(file_path)
+    if not language:
+        return {}
+    endpoints: list[EndpointInfo] = []
+    http_calls: list[HttpCallInfo] = []
+    pr = getattr(fpd, "parse_result", None)
+    if pr is not None:
+        endpoints.extend(getattr(pr, "endpoints", []))
+        http_calls.extend(getattr(pr, "http_calls", []))
+    if getattr(fpd, "content", ""):
+        eps, hcs = extract_rest_info_from_source(fpd.content, file_path, language)
+        endpoints.extend(eps)
+        http_calls.extend(hcs)
+
+    facts: dict[str, list[list[str]]] = {}
+    ep_rows = []
+    for ep in endpoints:
+        handler = _find_endpoint_handler(ep, file_path, file_node_index, handler_by_file_name)
+        if handler:
+            ep_rows.append([ep.url_pattern, ep.http_method, handler])
+    call_rows = []
+    for hc in http_calls:
+        source = _find_symbol_at_line(hc.line, file_path, file_node_index)
+        if source:
+            call_rows.append([hc.url, hc.http_method, source])
+    if ep_rows:
+        facts["rest_endpoints"] = ep_rows
+    if call_rows:
+        facts["rest_calls"] = call_rows
+    return facts
+
+
+def join_rest_links(
+    facts_by_file: dict[str, dict],
+) -> dict[tuple[str, str], float]:
+    """Match every stored HTTP call to every endpoint: ``{(caller, handler): conf}``.
+
+    Files are visited in path order and a pair keeps its highest confidence,
+    so the result does not depend on which build produced the facts.
+    """
+    all_endpoints: list[tuple[EndpointInfo, str]] = []
+    all_calls: list[tuple[str, str, str]] = []
+    for path in sorted(facts_by_file):
+        facts = facts_by_file[path] or {}
+        for url, method, handler in facts.get("rest_endpoints", []):
+            all_endpoints.append((EndpointInfo(url, method, "", 0), handler))
+        for url, method, source in facts.get("rest_calls", []):
+            all_calls.append((url, method, source))
+    links: dict[tuple[str, str], float] = {}
+    if not all_endpoints or not all_calls:
+        return links
 
     # Bucket endpoints by normalised URL once, for O(1)-ish candidate
     # lookup per call instead of scanning every endpoint (see the
     # _candidate_endpoints derivation comment above).
     by_norm_url, sorted_norm_urls = _build_endpoint_index(all_endpoints)
-
-    # Match HTTP calls to endpoints.
-    edges_created = 0
-    seen_edges: set[str] = set()
-
-    for hc, call_file in all_http_calls:
-        for ep, ep_file in _candidate_endpoints(hc.url, by_norm_url, sorted_norm_urls):
+    for url, method, source_id in all_calls:
+        for ep, target_id in _candidate_endpoints(url, by_norm_url, sorted_norm_urls):
             # HTTP method must match. A "get" call is treated as ambiguous
             # (fetch() defaults to GET even when options specify another
             # method, which the regex does not capture) and may match any
             # endpoint — but without the method bonus.
-            if hc.http_method != ep.http_method:
-                if hc.http_method != "get":
+            if method != ep.http_method:
+                if method != "get":
                     continue
                 method_bonus = 0.0
             else:
                 method_bonus = 0.1
-
-            url_conf = _match_confidence(ep.url_pattern, hc.url)
-            if url_conf <= 0:
+            url_conf = _match_confidence(ep.url_pattern, url)
+            if url_conf <= 0 or source_id == target_id:
                 continue
-
             confidence = min(url_conf + method_bonus, 1.0)
+            key = (source_id, target_id)
+            if confidence > links.get(key, 0.0):
+                links[key] = confidence
+    return links
 
-            # Find the source symbol (caller) containing the HTTP call.
-            source_id = _find_symbol_at_line(hc.line, call_file, file_node_index)
-            # Find the target symbol (endpoint handler).
-            target_id = _find_endpoint_handler(ep, ep_file, file_node_index, handler_by_file_name)
 
-            if not source_id or not target_id:
-                continue
-            if source_id == target_id:
-                continue
+def process_rest_linking(
+    parse_data_list: list,
+    graph: KnowledgeGraph,
+) -> int:
+    """Create CALLS edges between REST endpoints and HTTP client calls.
 
-            edge_key = f"{source_id}->{target_id}"
-            if edge_key in seen_edges:
-                continue
-            seen_edges.add(edge_key)
+    Links only the given files against each other (the full build links every
+    file through :func:`~synaptiq.core.ingestion.cross_file_links.process_cross_file_links`).
 
-            graph.add_relationship(
-                GraphRelationship(
-                    id=f"rest_calls:{source_id}->{target_id}",
-                    type=RelType.CALLS,
-                    source=source_id,
-                    target=target_id,
-                    properties={"confidence": confidence, "rest_link": True},
-                )
+    Returns
+    -------
+    int
+        Number of REST linking edges created.
+    """
+    file_node_index, handler_by_file_name = build_symbol_line_index(graph)
+    facts_by_file = {
+        fpd.file_path: rest_link_facts(fpd, file_node_index, handler_by_file_name)
+        for fpd in parse_data_list
+    }
+    links = join_rest_links(facts_by_file)
+    for (source_id, target_id), confidence in links.items():
+        graph.add_relationship(
+            GraphRelationship(
+                id=f"rest_calls:{source_id}->{target_id}",
+                type=RelType.CALLS,
+                source=source_id,
+                target=target_id,
+                properties={"confidence": confidence, "rest_link": True, "role": ROLE_REST},
             )
-            edges_created += 1
-
-    logger.info(
-        "REST linking: %d endpoints, %d HTTP calls, %d edges created",
-        len(all_endpoints),
-        len(all_http_calls),
-        edges_created,
-    )
-    return edges_created
+        )
+    logger.info("REST linking: %d edges created", len(links))
+    return len(links)
 
 
 # ------------------------------------------------------------------

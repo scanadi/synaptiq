@@ -23,9 +23,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+import time
+from concurrent.futures import Future
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import Resource, TextContent, Tool
@@ -67,9 +71,13 @@ from synaptiq.mcp.tools import (
 
 logger = logging.getLogger(__name__)
 
-server = Server("synaptiq")
-
 _storage: LadybugBackend | None = None
+_storage_init_lock = threading.Lock()
+# First-use open shared by every concurrent caller, and a short negative cache
+# so a failing open (a writer holding the index) is not retried per call.
+_open_inflight: "Future[LadybugBackend] | None" = None
+_open_failure: tuple[float, BaseException] | None = None
+_OPEN_FAILURE_TTL_SECONDS = 2.0
 _rwlock: AsyncRWLock | None = None
 _proxy_client: "SocketClient | None" = None
 
@@ -118,35 +126,69 @@ def _get_storage() -> LadybugBackend:
     unchanged, leaving the index untouched. The next ``serve --watch`` or
     ``analyze`` invocation rebuilds cleanly.
     """
-    from synaptiq.core.storage.ladybug_backend import is_lock_error, open_with_recovery
+    global _storage, _open_inflight, _open_failure  # noqa: PLW0603
+    # The lock only guards this state; the (up to 10 s) open runs outside it.
+    # Concurrent first calls wait on one shared future, so the index is opened
+    # once and a failure reaches every waiter at once.
+    with _storage_init_lock:
+        if _storage is not None:
+            return _storage
+        if _open_failure is not None:
+            failed_at, error = _open_failure
+            if time.monotonic() - failed_at < _OPEN_FAILURE_TTL_SECONDS:
+                raise error
+            _open_failure = None
+        future = _open_inflight
+        owner = future is None
+        if owner:
+            future = _open_inflight = Future()
+    if not owner:
+        return future.result()
+    try:
+        storage = _open_storage()
+    except BaseException as exc:
+        with _storage_init_lock:
+            _open_failure = (time.monotonic(), exc)
+            _open_inflight = None
+        future.set_exception(exc)
+        raise
+    with _storage_init_lock:
+        _storage = storage
+        _open_inflight = None
+    future.set_result(storage)
+    return storage
 
-    global _storage  # noqa: PLW0603
-    if _storage is None:
-        db_path = Path.cwd() / ".synaptiq" / "kuzu"
-        if db_path.exists():
-            try:
-                _storage = open_with_recovery(
-                    db_path,
-                    Path.cwd() / ".synaptiq" / "meta.json",
-                    read_only=True,
-                )
-                logger.info("Initialised storage (read-only) from %s", db_path)
-            except RuntimeError as exc:
-                if is_lock_error(exc):
-                    # Another process holds the database read-write
-                    # (e.g. ``synaptiq serve --watch``). LadybugDB allows
-                    # read-only opens only when no writer exists.
-                    raise RuntimeError(
-                        "The Synaptiq database is locked by another process "
-                        "(likely `synaptiq serve --watch`). Connect through "
-                        "that server instead of starting a standalone "
-                        "`synaptiq mcp` instance."
-                    ) from exc
-                raise
-        else:
-            _storage = LadybugBackend()
-            logger.warning("No .synaptiq/kuzu index found in %s", Path.cwd())
-    return _storage
+
+def _open_storage() -> LadybugBackend:
+    """Open the cwd's index read-only (bounded lock wait), or a bare backend."""
+    from synaptiq.core.storage import read_wait
+    from synaptiq.core.storage.ladybug_backend import is_lock_error
+
+    db_path = Path.cwd() / ".synaptiq" / "kuzu"
+    if not db_path.exists():
+        logger.warning("No .synaptiq/kuzu index found in %s", Path.cwd())
+        return LadybugBackend()
+    try:
+        # A lock conflict (a writer, or another process's WAL probe) is
+        # retried with the CLI's bounded backoff first.
+        storage = read_wait.open_read_only_with_wait(
+            db_path, Path.cwd() / ".synaptiq" / "meta.json"
+        )
+    except RuntimeError as exc:
+        if is_lock_error(exc):
+            # Another process holds the database read-write
+            # (e.g. ``synaptiq serve --watch``). LadybugDB allows
+            # read-only opens only when no writer exists.
+            raise RuntimeError(
+                "The Synaptiq database is locked by another process "
+                "(likely `synaptiq serve --watch`). Connect through "
+                "that server instead of starting a standalone "
+                "`synaptiq mcp` instance."
+            ) from exc
+        raise
+    logger.info("Initialised storage (read-only) from %s", db_path)
+    return storage
+
 
 TOOLS: list[Tool] = [
     Tool(
@@ -179,8 +221,7 @@ TOOLS: list[Tool] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "Bias results toward symbols in these files using "
-                        "Personalized PageRank."
+                        "Bias results toward symbols in these files using Personalized PageRank."
                     ),
                 },
                 "max_tokens": {
@@ -208,8 +249,7 @@ TOOLS: list[Tool] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "Bias results toward symbols near these files using "
-                        "Personalized PageRank."
+                        "Bias results toward symbols near these files using Personalized PageRank."
                     ),
                 },
                 "max_tokens": {
@@ -224,7 +264,9 @@ TOOLS: list[Tool] = [
         name="synaptiq_impact",
         description=(
             "Blast radius analysis: find all symbols affected by changing a given symbol, "
-            "grouped by depth with confidence scores."
+            "grouped by depth. Every row shows its path confidence (product of call-edge "
+            "confidences), a 'via' label for how the call was found (call, REST), and "
+            "[heuristic] when reached through a low-confidence edge."
         ),
         inputSchema={
             "type": "object",
@@ -237,6 +279,13 @@ TOOLS: list[Tool] = [
                     "type": "integer",
                     "description": "Maximum traversal depth (default 3, max 10).",
                     "default": 3,
+                },
+                "min_confidence": {
+                    "type": "number",
+                    "description": (
+                        "Omit rows whose path confidence is below this (0-1, default 0)."
+                    ),
+                    "default": 0,
                 },
                 "max_tokens": {
                     "type": "integer",
@@ -314,9 +363,7 @@ TOOLS: list[Tool] = [
     ),
     Tool(
         name="synaptiq_call_path",
-        description=(
-            "Find the shortest call chain between two symbols via BFS traversal."
-        ),
+        description=("Find the shortest call chain between two symbols via BFS traversal."),
         inputSchema={
             "type": "object",
             "properties": {
@@ -410,9 +457,7 @@ TOOLS: list[Tool] = [
     ),
     Tool(
         name="synaptiq_cycles",
-        description=(
-            "Detect circular dependencies using strongly connected components (igraph)."
-        ),
+        description=("Detect circular dependencies using strongly connected components (igraph)."),
         inputSchema={
             "type": "object",
             "properties": {
@@ -468,9 +513,7 @@ TOOLS: list[Tool] = [
                 },
                 "category": {
                     "type": "string",
-                    "description": (
-                        "Optional category (e.g. 'architecture', 'pattern')."
-                    ),
+                    "description": ("Optional category (e.g. 'architecture', 'pattern')."),
                 },
             },
             "required": ["key", "value"],
@@ -558,10 +601,11 @@ TOOLS: list[Tool] = [
     ),
 ]
 
-@server.list_tools()
+
 async def list_tools() -> list[Tool]:
     """Return the list of available Synaptiq tools."""
     return TOOLS
+
 
 def _apply_response_pipeline(result: str, max_tokens: int | None = None) -> str:
     """Apply secret scanning, token budgeting, freshness, and metadata to a tool response.
@@ -659,7 +703,10 @@ def dispatch_tool(name: str, arguments: dict, storage: LadybugBackend) -> str:
         )
     elif name == "synaptiq_impact":
         result = handle_impact(
-            storage, str(arguments.get("symbol", "")), depth=_as_int(arguments.get("depth"), 3)
+            storage,
+            str(arguments.get("symbol", "")),
+            depth=_as_int(arguments.get("depth"), 3),
+            min_confidence=_as_float(arguments.get("min_confidence"), 0.0),
         )
     elif name == "synaptiq_dead_code":
         result = handle_dead_code(storage)
@@ -724,7 +771,6 @@ def dispatch_tool(name: str, arguments: dict, storage: LadybugBackend) -> str:
     return _apply_response_pipeline(result, max_tokens)
 
 
-@server.call_tool()
 async def call_tool(name: str, arguments: dict) -> list[TextContent]:
     """Dispatch a tool call to the appropriate handler."""
     if _proxy_client is not None:
@@ -736,11 +782,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             # rwlock are now local; fall through to local dispatch.
             pass
 
-    storage = _get_storage()
+    storage = await asyncio.to_thread(_get_storage)
     result = await _dispatch_under_read_lock(dispatch_tool, name, arguments, storage)
     return [TextContent(type="text", text=result)]
 
-@server.list_resources()
+
 async def list_resources() -> list[Resource]:
     """Return the list of available Synaptiq resources."""
     return [
@@ -763,6 +809,7 @@ async def list_resources() -> list[Resource]:
             mimeType="text/plain",
         ),
     ]
+
 
 def dispatch_resource(uri_str: str, storage: LadybugBackend) -> str:
     """Synchronous resource dispatch.
@@ -792,7 +839,6 @@ def dispatch_resource(uri_str: str, storage: LadybugBackend) -> str:
     return wrap_with_metadata(result)
 
 
-@server.read_resource()
 async def read_resource(uri) -> str:
     """Read the contents of an Synaptiq resource."""
     if _proxy_client is not None:
@@ -801,8 +847,44 @@ async def read_resource(uri) -> str:
         except PrimaryPromotedError:
             pass
 
-    storage = _get_storage()
+    storage = await asyncio.to_thread(_get_storage)
     return await _dispatch_under_read_lock(dispatch_resource, str(uri), storage)
+
+
+async def _on_list_tools(
+    ctx: object, params: types.PaginatedRequestParams | None
+) -> types.ListToolsResult:
+    return types.ListToolsResult(tools=await list_tools())
+
+
+async def _on_call_tool(ctx: object, params: types.CallToolRequestParams) -> types.CallToolResult:
+    return types.CallToolResult(content=await call_tool(params.name, params.arguments or {}))
+
+
+async def _on_list_resources(
+    ctx: object, params: types.PaginatedRequestParams | None
+) -> types.ListResourcesResult:
+    return types.ListResourcesResult(resources=await list_resources())
+
+
+async def _on_read_resource(
+    ctx: object, params: types.ReadResourceRequestParams
+) -> types.ReadResourceResult:
+    uri = str(params.uri)
+    text = await read_resource(uri)
+    return types.ReadResourceResult(
+        contents=[types.TextResourceContents(uri=uri, mime_type="text/plain", text=text)]
+    )
+
+
+server = Server(
+    "synaptiq",
+    on_list_tools=_on_list_tools,
+    on_call_tool=_on_call_tool,
+    on_list_resources=_on_list_resources,
+    on_read_resource=_on_read_resource,
+)
+
 
 async def main() -> None:
     """Run the Synaptiq MCP server over stdio transport."""
@@ -812,6 +894,7 @@ async def main() -> None:
     set_profile("server")
     async with stdio_server() as (read, write):
         await server.run(read, write, server.create_initialization_options())
+
 
 if __name__ == "__main__":
     asyncio.run(main())

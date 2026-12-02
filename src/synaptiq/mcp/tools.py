@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from synaptiq.core.cypher_guard import check_read_only
+from synaptiq.core.graph.edge_roles import is_heuristic_edge, role_label, split_keyed
 from synaptiq.core.graph.graph import KnowledgeGraph
 from synaptiq.core.ingestion.dead_code import _is_test_file
 from synaptiq.core.memory import MemoryStore
@@ -88,6 +89,45 @@ def _community_names(storage: StorageBackend, node_id: str) -> list[str]:
     return [row[0] for row in rows if row and row[0]]
 
 
+_DISPATCH_KINDS = ("case", "msg", "lookup")
+
+
+def _dispatch_lines(storage: StorageBackend, node_id: str) -> list[str]:
+    """``Registered as:`` and ``Dispatched by:`` lines from keyed CALLS roles."""
+    try:
+        rows = storage.execute_raw(
+            "MATCH (a)-[r:CodeRelation]->(b) WHERE b.id = $id AND r.rel_type = 'calls' "
+            "AND r.role <> '' RETURN a.name, a.file_path, a.start_line, r.role, r.confidence",
+            parameters={"id": node_id},
+        )
+    except Exception:
+        return []
+    if not isinstance(rows, list):
+        return []
+    registered: list[str] = []
+    dispatched: list[tuple[str, str]] = []
+    for name, path, line, role, conf in sorted(rows, key=lambda r: (str(r[1]), r[2] or 0)):
+        tokens: dict[str, list[tuple[str, list[str]]]] = {}
+        for token in (role or "").split(";"):
+            parts = split_keyed(token)
+            if parts is not None:
+                tokens.setdefault(parts[0], []).append((token, parts[2]))
+        for _token, keys in tokens.get("registry", []):
+            crons = [k for _t, ks in tokens.get("cron", []) for k in ks]
+            suffix = f" (cron {', '.join(crons)})" if crons else ""
+            registered.append(f"{', '.join(keys)}{suffix}")
+        via = [t for kind in _DISPATCH_KINDS for t, _ in tokens.get(kind, [])]
+        if via:
+            label = role_label(";".join(via))
+            tag = f", confidence: {float(conf):.2f}" if conf is not None and conf < 1.0 else ""
+            dispatched.append((f"{name}  {path}:{line}", f"{label}{tag}"))
+    lines = [f"Registered as: {entry}" for entry in sorted(set(registered))]
+    if dispatched:
+        lines.append(f"\nDispatched by ({len(dispatched)}):")
+        lines.extend(f"  -> {where}  ({label})" for where, label in dispatched)
+    return lines
+
+
 def _confidence_tag(confidence: float) -> str:
     """Return a visual confidence indicator for edge display."""
     if confidence >= 0.9:
@@ -104,6 +144,50 @@ def _resolve_symbol(storage: StorageBackend, symbol: str) -> list:
         if results:
             return results
     return storage.fts_search(symbol, limit=1)
+
+
+_STALE_TAG = "  (file changed since index)"
+
+
+def _index_drift(storage: StorageBackend):
+    """``(repo_path, Drift)`` for the index *storage* serves, or ``None``."""
+    data_dir = getattr(storage, "data_dir", None)
+    if not isinstance(data_dir, Path):
+        return None
+    from synaptiq.core.drift import safe_compute_drift
+
+    drift = safe_compute_drift(data_dir.parent, data_dir)
+    return (data_dir.parent, drift) if drift is not None else None
+
+
+def _stale_paths(storage: StorageBackend) -> set[str]:
+    """Indexed files whose content no longer matches the index (confirmed only)."""
+    found = _index_drift(storage)
+    if found is None or not found[1].confirmed:
+        return set()
+    return found[1].stale_paths
+
+
+def _not_found(storage: StorageBackend, symbol: str) -> str:
+    """``Symbol 'x' not found.``, naming changed files that contain the name."""
+    message = f"Symbol '{symbol}' not found."
+    try:
+        found = _index_drift(storage)
+        if found is None:
+            return message
+        from synaptiq.core.drift import files_containing
+
+        repo_path, drift = found
+        hits = files_containing(repo_path, drift.touched_paths, symbol.strip())
+    except Exception:
+        return message
+    if not hits:
+        return message
+    shown = ", ".join(hits[:5]) + (f" (+{len(hits) - 5} more)" if len(hits) > 5 else "")
+    return (
+        f"{message}\n'{symbol}' appears in {len(hits)} source file(s) changed since "
+        f"the index: {shown}\nRun `synaptiq analyze .` to index the changes."
+    )
 
 
 def handle_list_repos(registry_dir: Path | None = None) -> str:
@@ -294,21 +378,29 @@ def handle_context(
 
     results = _resolve_symbol(storage, symbol)
     if not results:
-        return f"Symbol '{symbol}' not found."
+        return _not_found(storage, symbol)
 
     node = storage.get_node(results[0].node_id)
     if not node:
-        return f"Symbol '{symbol}' not found."
+        return _not_found(storage, symbol)
+
+    stale = _stale_paths(storage)
+
+    def mark(path: str | None) -> str:
+        return _STALE_TAG if path in stale else ""
 
     label_display = node.label.value.title() if node.label else "Unknown"
     lines = [f"Symbol: {node.name} ({label_display})"]
-    lines.append(f"File: {node.file_path}:{node.start_line}-{node.end_line}")
+    lines.append(f"File: {node.file_path}:{node.start_line}-{node.end_line}{mark(node.file_path)}")
 
     if node.signature:
         lines.append(f"Signature: {node.signature}")
 
     if node.is_dead:
         lines.append("Status: DEAD CODE (unreachable)")
+
+    dispatch_lines = _dispatch_lines(storage, node.id)
+    lines.extend(line for line in dispatch_lines if line.startswith("Registered as:"))
 
     try:
         callers_raw = storage.get_callers_with_confidence(node.id)
@@ -325,7 +417,9 @@ def handle_context(
         lines.append(f"\nCallers ({len(callers_raw)}):")
         for c, conf in callers_raw:
             tag = _confidence_tag(conf)
-            lines.append(f"  -> {c.name}  {c.file_path}:{c.start_line}{tag}")
+            lines.append(f"  -> {c.name}  {c.file_path}:{c.start_line}{tag}{mark(c.file_path)}")
+
+    lines.extend(line for line in dispatch_lines if not line.startswith("Registered as:"))
 
     try:
         callees_raw = storage.get_callees_with_confidence(node.id)
@@ -342,13 +436,13 @@ def handle_context(
         lines.append(f"\nCallees ({len(callees_raw)}):")
         for c, conf in callees_raw:
             tag = _confidence_tag(conf)
-            lines.append(f"  -> {c.name}  {c.file_path}:{c.start_line}{tag}")
+            lines.append(f"  -> {c.name}  {c.file_path}:{c.start_line}{tag}{mark(c.file_path)}")
 
     type_refs = storage.get_type_refs(node.id)
     if type_refs:
         lines.append(f"\nType references ({len(type_refs)}):")
         for t in type_refs:
-            lines.append(f"  -> {t.name}  {t.file_path}")
+            lines.append(f"  -> {t.name}  {t.file_path}{mark(t.file_path)}")
 
     heritage_rows = _heritage_rows(storage, node.id)
     if heritage_rows:
@@ -374,14 +468,16 @@ def handle_context(
             importers = [r[0] for r in import_rows if r[0]]
             lines.append(f"\nImported by ({len(importers)}):")
             for imp in importers:
-                lines.append(f"  -> {imp}")
+                lines.append(f"  -> {imp}{mark(imp)}")
 
     lines.append("")
     lines.append("Next: Use impact() if planning changes to this symbol.")
     return "\n".join(lines)
 
 
-def handle_impact(storage: StorageBackend, symbol: str, depth: int = 3) -> str:
+def handle_impact(
+    storage: StorageBackend, symbol: str, depth: int = 3, min_confidence: float = 0.0
+) -> str:
     """Analyse the blast radius of changing a symbol, grouped by hop depth.
 
     Uses BFS traversal through CALLS edges to find all affected symbols
@@ -391,48 +487,66 @@ def handle_impact(storage: StorageBackend, symbol: str, depth: int = 3) -> str:
         storage: The storage backend.
         symbol: The symbol name to analyse.
         depth: Maximum traversal depth (default 3).
+        min_confidence: Omit rows whose path confidence (best product of CALLS
+            confidences over any path within ``depth`` hops) is below this.
 
     Returns:
-        Formatted impact analysis with depth-grouped sections.
+        Formatted impact analysis with depth-grouped sections; every row carries
+        its path confidence, a ``via`` provenance label, and ``[heuristic]``
+        when the hop that reached it is a low-confidence edge.
     """
     if not symbol or not symbol.strip():
         return "Error: 'symbol' parameter is required and cannot be empty."
 
     depth = max(1, min(depth, MAX_TRAVERSE_DEPTH))
+    min_confidence = max(0.0, min(min_confidence, 1.0))
 
     results = _resolve_symbol(storage, symbol)
     if not results:
-        return f"Symbol '{symbol}' not found."
+        return _not_found(storage, symbol)
 
     start_node = storage.get_node(results[0].node_id)
     if not start_node:
-        return f"Symbol '{symbol}' not found."
+        return _not_found(storage, symbol)
 
-    affected_with_depth = storage.traverse_with_depth(start_node.id, depth, direction="callers")
-    if not affected_with_depth:
+    all_hits = storage.traverse_with_depth(start_node.id, depth, direction="callers")
+    if not all_hits:
         return f"No upstream callers found for '{symbol}'."
+    # Epsilon: a path product like 0.75 * 0.8 must still count as "at 0.6".
+    hits = [h for h in all_hits if h.confidence + 1e-9 >= min_confidence]
+    if not hits:
+        return "\n".join(
+            [
+                f"No upstream callers of '{symbol}' at or above confidence "
+                f"{min_confidence:.2f} ({len(all_hits)} below it).",
+            ]
+        )
 
     by_depth: dict[int, list] = {}
-    for node, d in affected_with_depth:
-        by_depth.setdefault(d, []).append(node)
+    for hit in hits:
+        by_depth.setdefault(hit.depth, []).append(hit)
 
-    total = len(affected_with_depth)
     label_display = start_node.label.value.title()
     lines = [f"Impact analysis for: {start_node.name} ({label_display})"]
-    lines.append(f"Depth: {depth} | Total: {total} symbols")
+    header = f"Depth: {depth}"
+    if min_confidence > 0:
+        header += f" | Min confidence: {min_confidence:.2f}"
+    lines.append(f"{header} | Total: {len(hits)} symbols")
+    lines.append("Confidence is the product of call-edge confidences along the best path.")
 
-    conf_lookup = {
-        node.id: conf for node, conf in storage.get_callers_with_confidence(start_node.id)
-    }
-
+    stale = _stale_paths(storage)
     counter = 1
     for d in sorted(by_depth.keys()):
         depth_label = _DEPTH_LABELS.get(d, "Transitive (review)")
         lines.append(f"\nDepth {d} — {depth_label}:")
-        for node in by_depth[d]:
+        for hit in by_depth[d]:
+            node = hit.node
             label = node.label.value.title() if node.label else "Unknown"
-            conf = conf_lookup.get(node.id)
-            tag = f"  (confidence: {conf:.2f})" if conf is not None else ""
+            tag = f"  (confidence: {hit.confidence:.2f}, via {role_label(hit.role)})"
+            if is_heuristic_edge(hit.edge_confidence):
+                tag += " [heuristic]"
+            if node.file_path in stale:
+                tag += _STALE_TAG
             lines.append(
                 f"  {counter}. {node.name} ({label}) -- {node.file_path}:{node.start_line}{tag}"
             )
@@ -1270,9 +1384,12 @@ def handle_test_impact(
     test_hits: dict[str, list[tuple[str, str, int]]] = {}
 
     for sym_id, sym_name in changed_symbol_ids:
-        for caller, depth in storage.traverse_with_depth(sym_id, 4, direction="callers"):
+        for hit in storage.traverse_with_depth(sym_id, 4, direction="callers"):
+            caller = hit.node
             if _is_test_file(caller.file_path):
-                test_hits.setdefault(caller.file_path, []).append((caller.name, sym_name, depth))
+                test_hits.setdefault(caller.file_path, []).append(
+                    (caller.name, sym_name, hit.depth)
+                )
 
     if not test_hits:
         return (
@@ -1508,7 +1625,7 @@ def handle_export(
     # Deeper hops if depth > 1.
     if depth >= 2:
         deeper_nodes = storage.traverse_with_depth(root_node.id, depth, direction="callers")
-        deeper = [(n, d) for n, d in deeper_nodes if d >= 2]
+        deeper = [(hit.node, hit.depth) for hit in deeper_nodes if hit.depth >= 2]
         if deeper:
             deep_lines = [f"\n=== Transitive Callers (depth 2-{depth}, {len(deeper)} symbols) ==="]
             for i, (node, d) in enumerate(deeper[:20], 1):

@@ -385,6 +385,44 @@ async function run() {
 # ---------------------------------------------------------------------------
 
 
+def test_local_aliased_export_marks_local_name(ts_parser: TypeScriptParser) -> None:
+    """``export { a as b }`` exports the local ``a``; it is not a re-export."""
+    result = ts_parser.parse("function a() {}\nexport { a as b };\n", "m.ts")
+
+    assert "a" in result.exports
+    assert not [imp for imp in result.imports if imp.is_reexport]
+
+
+def test_aliased_reexport_records_exported_and_local_name(ts_parser: TypeScriptParser) -> None:
+    result = ts_parser.parse('export { a as b, c, d as d } from "./x";\n', "barrel.ts")
+
+    (imp,) = result.imports
+    assert imp.is_reexport
+    assert imp.names == ["b=a", "c", "d"]
+
+
+def test_aliased_import_records_local_and_imported_name(ts_parser: TypeScriptParser) -> None:
+    result = ts_parser.parse('import Def, { a as b, c } from "./x";\n', "use.ts")
+
+    (imp,) = result.imports
+    assert imp.names == ["Def", "b=a", "c"]
+
+
+def test_import_then_export_emits_reexport(ts_parser: TypeScriptParser) -> None:
+    code = """\
+import Def from "./d";
+import { a, b as bee } from "./x";
+import * as ns from "./n";
+function local() {}
+export { a, bee as b2, Def, ns, local };
+"""
+    result = ts_parser.parse(code, "relay.ts")
+
+    reexports = {imp.module: imp.names for imp in result.imports if imp.is_reexport}
+    assert reexports == {"./x": ["a", "b2=b"], "./d": ["Def"]}
+    assert {"a", "bee", "Def", "ns", "local"} <= set(result.exports)
+
+
 def test_module_exports_identifier(js_parser: TypeScriptParser) -> None:
     """``module.exports = ClassName`` marks ClassName as exported."""
     code = """\

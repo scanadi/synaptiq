@@ -142,6 +142,10 @@ def _is_entry_point(node: GraphNode, graph: KnowledgeGraph) -> bool:
         return True
 
     incoming_calls = graph.get_incoming(node.id, RelType.CALLS)
+    # A handler registered by key (``{ name: "job", handler: fn }``) is invoked
+    # by the framework that reads the registry.
+    if any("registry[" in (rel.properties.get("role") or "") for rel in incoming_calls):
+        return True
     if incoming_calls:
         return False
 

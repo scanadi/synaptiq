@@ -13,6 +13,7 @@ import pytest
 from typer.testing import CliRunner
 
 from synaptiq import __version__
+from synaptiq.cli.main import _healthy_server_socket as _real_healthy_server_socket
 from synaptiq.cli.main import app
 
 runner = CliRunner()
@@ -822,6 +823,26 @@ class TestStatus:
         assert "42" in _plain(result.output)  # symbols
         assert "100" in _plain(result.output)  # relationships
 
+    def test_status_values_share_one_column(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        data_dir = tmp_path / ".synaptiq"
+        data_dir.mkdir()
+        meta = {
+            "version": "0.1.0",
+            "stats": {"files": 10, "symbols": 42, "relationships": 100, "clusters": 3,
+                      "flows": 2, "dead_code": 5, "coupled_pairs": 1},
+            "last_indexed_at": "2025-01-15T10:00:00+00:00",
+        }
+        (data_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        result = runner.invoke(app, ["status"])
+        assert result.exit_code == 0, result.output
+        rows = [ln for ln in result.output.splitlines() if re.match(r"  [A-Z][\w ]*:", ln)]
+        assert len(rows) >= 8, result.output
+        columns = {ln: len(ln) - len(ln.split(":", 1)[1].lstrip()) for ln in rows}
+        assert len(set(columns.values())) == 1, columns
+
     @staticmethod
     def _write_index(tmp_path: Path, state: dict | None, *, embeddings: int = 0) -> Path:
         data_dir = tmp_path / ".synaptiq"
@@ -995,6 +1016,13 @@ class TestListRepos:
         assert result.exit_code == 0
         assert "my-project" in _plain(result.output)
 
+    def test_list_prints_brackets_verbatim(self) -> None:
+        answer = "Indexed repositories (1):\n\n  1. [bold]proj[/bold] [/red] list[int]"
+        with patch("synaptiq.mcp.tools.handle_list_repos", return_value=answer):
+            result = runner.invoke(app, ["list"])
+        assert result.exit_code == 0, result.output
+        assert answer in result.output
+
     def test_list_no_repos(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """List should show 'no repos' message when none are indexed."""
         monkeypatch.chdir(tmp_path)
@@ -1149,6 +1177,22 @@ class TestImpact:
                 result = runner.invoke(app, ["impact", "foo"])
         assert result.exit_code == 0
 
+    def test_impact_min_confidence_and_heuristic_tag(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """--min-confidence reaches the handler and "[heuristic]" survives Rich."""
+        monkeypatch.chdir(tmp_path)
+        mock_storage = MagicMock()
+        with patch("synaptiq.cli.main._load_storage", return_value=mock_storage):
+            with patch(
+                "synaptiq.mcp.server.handle_impact",
+                return_value="  1. fuzzy (Function)  (confidence: 0.50, via call) [heuristic]",
+            ) as handler:
+                result = runner.invoke(app, ["impact", "foo", "--min-confidence", "0.6"])
+        assert result.exit_code == 0
+        assert handler.call_args.kwargs["min_confidence"] == pytest.approx(0.6)
+        assert "[heuristic]" in _plain(result.output)
+
 
 class TestDeadCode:
     """Tests for the dead-code command."""
@@ -1196,6 +1240,915 @@ class TestCypher:
                 result = runner.invoke(app, ["cypher", "MATCH (n) RETURN n"])
         assert result.exit_code == 0
         assert "Results" in _plain(result.output)
+
+
+# (argv, handler patched in synaptiq.mcp.server) for each read command.
+_READ_COMMANDS = [
+    (["query", "find classes"], "handle_query"),
+    (["context", "MyClass"], "handle_context"),
+    (["impact", "MyClass"], "handle_impact"),
+    (["dead-code"], "handle_dead_code"),
+    (["cypher", "MATCH (n) RETURN n"], "handle_cypher"),
+]
+_READ_IDS = [argv[0] for argv, _ in _READ_COMMANDS]
+_TRAILER_RE = re.compile(r"^\[index: \d+s old\]$")
+
+
+def _write_fresh_meta(repo: Path) -> None:
+    from datetime import datetime, timezone
+
+    data_dir = repo / ".synaptiq"
+    data_dir.mkdir(exist_ok=True)
+    meta = {"last_indexed_at": datetime.now(timezone.utc).isoformat()}
+    (data_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+
+def _last_line(output: str) -> str:
+    return [line for line in output.splitlines() if line.strip()][-1].strip()
+
+
+class TestReadCommandOutput:
+    """Read commands print the tool answer verbatim, freshness line included."""
+
+    @pytest.mark.parametrize(("argv", "handler"), _READ_COMMANDS, ids=_READ_IDS)
+    def test_read_commands_print_freshness_trailer(
+        self, argv: list[str], handler: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("SYNAPTIQ_MCP_FRESHNESS", raising=False)
+        _write_fresh_meta(tmp_path)
+        with patch("synaptiq.cli.main._load_storage", return_value=MagicMock()):
+            with patch(f"synaptiq.mcp.server.{handler}", return_value="Answer body."):
+                result = runner.invoke(app, argv)
+        assert result.exit_code == 0, result.output
+        assert "Answer body." in result.output
+        assert _TRAILER_RE.match(_last_line(result.output)), result.output
+
+    @pytest.mark.parametrize(
+        ("argv", "handler"),
+        _READ_COMMANDS,
+        ids=_READ_IDS,
+    )
+    def test_read_command_never_wraps_long_lines(
+        self, argv: list[str], handler: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("COLUMNS", "40")
+        answer = "def resolve_call(" + ", ".join(f"arg{i}" for i in range(30)) + ")"
+        with patch("synaptiq.cli.main._load_storage", return_value=MagicMock()):
+            with patch(f"synaptiq.mcp.server.{handler}", return_value=answer):
+                result = runner.invoke(app, argv)
+        assert result.exit_code == 0, result.output
+        assert answer in result.output.splitlines()
+
+    def test_list_never_wraps_long_lines(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("COLUMNS", "40")
+        answer = "repo " + "/very/long/path" * 10
+        with patch("synaptiq.mcp.tools.handle_list_repos", return_value=answer):
+            result = runner.invoke(app, ["list"])
+        assert result.exit_code == 0, result.output
+        assert answer in result.output.splitlines()
+
+    @pytest.mark.parametrize(("argv", "handler"), _READ_COMMANDS, ids=_READ_IDS)
+    def test_read_command_prints_brackets_verbatim(
+        self, argv: list[str], handler: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        answer = "def f(x: list[int]) -> [bold]str[/bold] [/red]"
+        with patch("synaptiq.cli.main._load_storage", return_value=MagicMock()):
+            with patch(f"synaptiq.mcp.server.{handler}", return_value=answer):
+                result = runner.invoke(app, argv)
+        assert result.exit_code == 0, result.output
+        assert answer in result.output
+
+    @pytest.mark.parametrize(("argv", "handler"), _READ_COMMANDS, ids=_READ_IDS)
+    def test_read_command_omits_trailer_when_freshness_disabled(
+        self, argv: list[str], handler: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("SYNAPTIQ_MCP_FRESHNESS", "0")
+        _write_fresh_meta(tmp_path)
+        with patch("synaptiq.cli.main._load_storage", return_value=MagicMock()):
+            with patch(f"synaptiq.mcp.server.{handler}", return_value="Answer body."):
+                result = runner.invoke(app, argv)
+        assert result.exit_code == 0, result.output
+        assert "[index:" not in result.output
+        assert _last_line(result.output) == "Answer body."
+
+    @pytest.mark.parametrize(("argv", "handler"), _READ_COMMANDS, ids=_READ_IDS)
+    def test_read_command_prints_trailer_from_server_socket(
+        self, argv: list[str], handler: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "s.sock").touch()
+        monkeypatch.setattr(
+            "synaptiq.cli.main._healthy_server_socket", lambda _d: str(tmp_path / "s.sock")
+        )
+        monkeypatch.setattr(
+            "synaptiq.cli.main._call_tool_via_server",
+            lambda _s, _t, _a: "Answer body.\n\n[index: 8s old]",
+        )
+        result = runner.invoke(app, argv)
+        assert result.exit_code == 0, result.output
+        assert _last_line(result.output) == "[index: 8s old]"
+
+
+_LOCK_MESSAGE = (
+    "IO exception: Could not set lock on file : /repo/.synaptiq/kuzu "
+    "(Lock is held by PID 4242)\nSee the docs: https://docs.ladybugdb.com/concurrency"
+)
+_CHECKPOINT_PENDING_MESSAGE = (
+    "Runtime exception: Cannot open database in read-only mode while checkpoint recovery "
+    "is pending. If another process is checkpointing, retry after it finishes; otherwise "
+    "reopen in read-write mode to complete recovery before opening read-only."
+)
+
+
+class _FakeClock:
+    """Stands in for ``time`` in ``read_wait``: sleeping advances the clock."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def _write_lock_file(data_dir: Path, socket_path: Path) -> None:
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "synaptiq.lock").write_text(
+        json.dumps(
+            {"pid": os.getpid(), "socket": str(socket_path), "started_at": "2026-11-14T00:00:00"}
+        )
+    )
+
+
+class TestReadLockWait:
+    """Direct reads wait briefly for a writer and name the real lock holder."""
+
+    def _index(self, tmp_path: Path) -> None:
+        (tmp_path / ".synaptiq").mkdir()
+        (tmp_path / ".synaptiq" / "kuzu").write_bytes(b"")
+
+    def test_read_waits_for_short_writer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        self._index(tmp_path)
+        clock = _FakeClock()
+        monkeypatch.setattr("synaptiq.core.storage.read_wait.time", clock)
+        opener = MagicMock(
+            side_effect=[RuntimeError(_LOCK_MESSAGE), RuntimeError(_LOCK_MESSAGE), MagicMock()]
+        )
+        monkeypatch.setattr("synaptiq.core.storage.ladybug_backend.open_with_recovery", opener)
+        with patch("synaptiq.mcp.server.handle_query", return_value="1. a (Function)"):
+            result = runner.invoke(app, ["query", "a"])
+        assert result.exit_code == 0, result.output
+        assert "1. a (Function)" in result.output
+        assert opener.call_count == 3
+        assert len(clock.sleeps) == 2
+        assert all(0 < s for s in clock.sleeps)
+
+    def test_read_lock_error_names_holder_pid(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        self._index(tmp_path)
+        clock = _FakeClock()
+        monkeypatch.setattr("synaptiq.core.storage.read_wait.time", clock)
+        opener = MagicMock(side_effect=RuntimeError(_LOCK_MESSAGE))
+        monkeypatch.setattr("synaptiq.core.storage.ladybug_backend.open_with_recovery", opener)
+        result = runner.invoke(app, ["query", "a"])
+        out = _plain(result.output)
+        assert result.exit_code == 1
+        assert "PID 4242" in out
+        assert "serve" not in out
+        # Bounded: the wait stops at the deadline, with a handful of attempts.
+        from synaptiq.core.storage.read_wait import READ_LOCK_WAIT_SECONDS
+
+        assert clock.now <= READ_LOCK_WAIT_SECONDS
+        assert 2 <= opener.call_count <= 8
+
+    def test_read_waits_through_pending_checkpoint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A writer's checkpoint is a busy index, not corruption: wait, then say so."""
+        monkeypatch.chdir(tmp_path)
+        self._index(tmp_path)
+        monkeypatch.setattr("synaptiq.core.storage.read_wait.time", _FakeClock())
+        pending = RuntimeError(_CHECKPOINT_PENDING_MESSAGE)
+        opener = MagicMock(side_effect=[pending, MagicMock()])
+        monkeypatch.setattr("synaptiq.core.storage.ladybug_backend.open_with_recovery", opener)
+        with patch("synaptiq.mcp.server.handle_query", return_value="1. a (Function)"):
+            result = runner.invoke(app, ["query", "a"])
+        assert result.exit_code == 0, result.output
+        assert opener.call_count == 2
+
+        opener = MagicMock(side_effect=pending)
+        monkeypatch.setattr("synaptiq.core.storage.ladybug_backend.open_with_recovery", opener)
+        result = runner.invoke(app, ["query", "a"])
+        out = _plain(result.output)
+        assert result.exit_code == 1
+        assert "checkpoint pending" in out
+        assert "corrupt" not in out
+        assert opener.call_count >= 2
+
+    def test_read_lock_error_without_pid(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        self._index(tmp_path)
+        monkeypatch.setattr("synaptiq.core.storage.read_wait.time", _FakeClock())
+        opener = MagicMock(side_effect=RuntimeError("database lock busy [x]"))
+        monkeypatch.setattr("synaptiq.core.storage.ladybug_backend.open_with_recovery", opener)
+        result = runner.invoke(app, ["query", "a"])
+        out = _plain(result.output)
+        assert result.exit_code == 1
+        assert "another process" in out
+        assert "serve" not in out
+
+    def test_read_skips_socket_for_analyze_lock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr("synaptiq.cli.main._healthy_server_socket", _real_healthy_server_socket)
+        _write_lock_file(tmp_path / ".synaptiq", tmp_path / ".synaptiq" / "synaptiq.sock")
+        forward = MagicMock(side_effect=AssertionError("must not forward"))
+        monkeypatch.setattr("synaptiq.cli.main._call_tool_via_server", forward)
+        with patch("synaptiq.cli.main._load_storage", return_value=MagicMock()):
+            with patch("synaptiq.mcp.server.handle_query", return_value="1. a (Function)"):
+                result = runner.invoke(app, ["query", "a"])
+        assert result.exit_code == 0, result.output
+        assert "could not reach running server" not in _plain(result.output)
+        assert "1. a (Function)" in result.output
+        forward.assert_not_called()
+
+    def test_read_forwards_to_healthy_server(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr("synaptiq.cli.main._healthy_server_socket", _real_healthy_server_socket)
+        sock = tmp_path / ".synaptiq" / "synaptiq.sock"
+        _write_lock_file(tmp_path / ".synaptiq", sock)
+        sock.touch()
+        monkeypatch.setattr(
+            "synaptiq.cli.main._call_tool_via_server", lambda _s, _t, _a: "From the server."
+        )
+        load = MagicMock(side_effect=AssertionError("must not open the database"))
+        monkeypatch.setattr("synaptiq.cli.main._load_storage", load)
+        result = runner.invoke(app, ["query", "a"])
+        assert result.exit_code == 0, result.output
+        assert "From the server." in result.output
+        load.assert_not_called()
+
+    def test_analyze_refuses_lock_held_without_socket(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Another `analyze` or bare `watch` holds the lock: no fake server delegation."""
+        from synaptiq.core.daemon.lock import LockManager
+
+        monkeypatch.chdir(tmp_path)
+        data_dir = tmp_path / ".synaptiq"
+        holder = LockManager(data_dir)
+        assert holder.try_acquire() is not None
+        assert not holder.socket_path.exists()
+        reindex = MagicMock()
+        monkeypatch.setattr("synaptiq.cli.main._reindex_via_server", reindex)
+        try:
+            result = runner.invoke(app, ["analyze", ".", "--embeddings", "off"])
+            lock_kept = (data_dir / "synaptiq.lock").exists()
+        finally:
+            holder.release()
+        assert lock_kept
+        out = _plain(result.output)
+        assert result.exit_code == 1, result.output
+        assert f"PID {os.getpid()}" in out
+        assert "Server running" not in out
+        reindex.assert_not_called()
+
+    def test_analyze_delegates_to_server_with_socket(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from synaptiq.core.daemon.lock import LockManager
+
+        monkeypatch.chdir(tmp_path)
+        data_dir = tmp_path / ".synaptiq"
+        holder = LockManager(data_dir)
+        assert holder.try_acquire() is not None
+        sock = holder.socket_path
+        sock.touch()
+        reindex = MagicMock()
+        monkeypatch.setattr("synaptiq.cli.main._reindex_via_server", reindex)
+        try:
+            result = runner.invoke(app, ["analyze", ".", "--embeddings", "off"])
+        finally:
+            holder.release()
+        assert result.exit_code == 0, result.output
+        assert reindex.call_count == 1
+        assert reindex.call_args.args[0] == str(sock)
+
+    def test_clean_still_refuses_while_lock_holder_is_live(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`clean` keeps treating any live lock holder (e.g. `analyze`) as in use."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr("synaptiq.cli.main._healthy_server_socket", _real_healthy_server_socket)
+        _write_lock_file(tmp_path / ".synaptiq", tmp_path / ".synaptiq" / "synaptiq.sock")
+        result = runner.invoke(app, ["clean", "-f"])
+        assert result.exit_code == 1
+        assert (tmp_path / ".synaptiq").exists()
+
+
+def _git(repo: Path, *args: str) -> str:
+    import subprocess
+
+    return subprocess.run(
+        ["git", *args], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+class TestDriftSinceIndex:
+    """Reads say which source files changed since the index."""
+
+    @pytest.fixture(autouse=True)
+    def _fresh_caches(self, monkeypatch: pytest.MonkeyPatch):
+        from synaptiq.core import drift as drift_module
+        from synaptiq.mcp import freshness as freshness_module
+
+        monkeypatch.delenv("SYNAPTIQ_MCP_FRESHNESS", raising=False)
+        self._caches = (drift_module._cache, freshness_module._cache)
+        self._clear()
+        yield
+        self._clear()
+
+    def _clear(self) -> None:
+        for cache in self._caches:
+            cache.clear()
+
+    def _invoke(self, argv: list[str]):
+        self._clear()
+        result = runner.invoke(app, argv)
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    def _indexed_repo(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str]:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / ".gitignore").write_text(".synaptiq/\n", encoding="utf-8")
+        (repo / "a.py").write_text("def alpha():\n    return 1\n", encoding="utf-8")
+        (repo / "c.py").write_text(
+            "from a import alpha\n\n\ndef gamma():\n    return alpha()\n", encoding="utf-8"
+        )
+        _git(repo, "init", "-q")
+        _git(repo, "config", "user.email", "t@example.com")
+        _git(repo, "config", "user.name", "t")
+        _git(repo, "config", "commit.gpgsign", "false")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "a")
+        monkeypatch.chdir(repo)
+        self._invoke(["analyze", "--embeddings", "off"])
+        return repo, _git(repo, "rev-parse", "HEAD")
+
+    @staticmethod
+    def _edit_and_add(repo: Path) -> None:
+        (repo / "a.py").write_text("def alpha():\n    return 2\n", encoding="utf-8")
+        (repo / "b.py").write_text("def beta():\n    return 3\n", encoding="utf-8")
+
+    @pytest.mark.parametrize(
+        "argv", [["query", "alpha"], ["context", "alpha"], ["impact", "alpha"], ["dead-code"]]
+    )
+    def test_read_trailer_reports_changed_and_new_files(
+        self, argv: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo, head = self._indexed_repo(tmp_path, monkeypatch)
+        self._edit_and_add(repo)
+
+        output = self._invoke(argv)
+
+        expected = f"1 changed, 1 new source files since index @{head[:7]} (HEAD {head[:7]})"
+        last = _last_line(output)
+        assert last.startswith("[index: ") and last.endswith(f"{expected}]"), output
+
+    def test_not_found_names_changed_file_with_symbol(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo, _ = self._indexed_repo(tmp_path, monkeypatch)
+        self._edit_and_add(repo)
+
+        for command in ("impact", "context"):
+            output = self._invoke([command, "beta"])
+            assert "Symbol 'beta' not found." in output
+            assert "'beta' appears in 1 source file(s) changed since the index: b.py" in output
+            assert "Run `synaptiq analyze .`" in output
+
+        output = self._invoke(["impact", "nosuchname"])
+        assert "nosuchname' not found." in output
+        assert "appears in" not in output
+
+    def test_status_shows_drift_line(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        repo, head = self._indexed_repo(tmp_path, monkeypatch)
+        short = head[:7]
+
+        output = self._invoke(["status"])
+        assert f"Drift:          0 changed, 0 new source files since index @{short}" in output
+        assert "0 changed, 0 new source files" in _last_line(self._invoke(["impact", "alpha"]))
+
+        self._edit_and_add(repo)
+        assert "Drift:          1 changed, 1 new source files" in self._invoke(["status"])
+
+        self._invoke(["analyze", "--embeddings", "off"])
+        assert "Drift:          0 changed, 0 new source files" in self._invoke(["status"])
+        assert "0 changed, 0 new source files" in _last_line(self._invoke(["context", "alpha"]))
+
+    def test_context_impact_mark_rows_from_changed_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo, _ = self._indexed_repo(tmp_path, monkeypatch)
+        before = self._invoke(["impact", "alpha"])
+        assert "gamma" in before
+        assert "(file changed since index)" not in before
+
+        with (repo / "c.py").open("a", encoding="utf-8") as fh:
+            fh.write("# edited\n")
+
+        impact = self._invoke(["impact", "alpha"]).splitlines()
+        impact_rows = [line for line in impact if "gamma" in line]
+        assert impact_rows and all("(file changed since index)" in r for r in impact_rows)
+
+        context = self._invoke(["context", "alpha"]).splitlines()
+        caller_rows = [line for line in context if "gamma" in line]
+        assert caller_rows and all("(file changed since index)" in r for r in caller_rows)
+        file_line = next(line for line in context if line.startswith("File: "))
+        assert "(file changed since index)" not in file_line
+
+
+class TestAnalyzeAfterCommit:
+    """`analyze` stays incremental after a commit or checkout."""
+
+    @pytest.fixture(autouse=True)
+    def _fresh_caches(self):
+        from synaptiq.core import drift as drift_module
+
+        drift_module._cache.clear()
+        yield
+        drift_module._cache.clear()
+
+    def _invoke(self, argv: list[str]) -> str:
+        from synaptiq.core import drift as drift_module
+
+        drift_module._cache.clear()
+        result = runner.invoke(app, argv)
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    @staticmethod
+    def _commit(repo: Path, msg: str) -> str:
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "--allow-empty", "-m", msg)
+        return _git(repo, "rev-parse", "HEAD")
+
+    def _indexed_repo(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str]:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / ".gitignore").write_text(".synaptiq/\n", encoding="utf-8")
+        for i in range(30):
+            (repo / f"m{i}.py").write_text(f"def fn{i}():\n    return {i}\n", encoding="utf-8")
+        _git(repo, "init", "-q")
+        _git(repo, "config", "user.email", "t@example.com")
+        _git(repo, "config", "user.name", "t")
+        _git(repo, "config", "commit.gpgsign", "false")
+        head = self._commit(repo, "base")
+        monkeypatch.chdir(repo)
+        self._invoke(["analyze", "--embeddings", "off"])
+        return repo, head
+
+    def _commit_three_files(self, repo: Path) -> str:
+        (repo / "m0.py").write_text("def fn0():\n    return 100\n", encoding="utf-8")
+        (repo / "m1.py").write_text("def fn1():\n    return 101\n", encoding="utf-8")
+        (repo / "m2.py").write_text(
+            "def fn2():\n    return 102\n\n\ndef freshly_added():\n    return fn2()\n",
+            encoding="utf-8",
+        )
+        return self._commit(repo, "three files")
+
+    def test_analyze_after_commit_stays_incremental(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo, _ = self._indexed_repo(tmp_path, monkeypatch)
+        self._commit_three_files(repo)
+
+        output = self._invoke(["analyze", "--embeddings", "off"])
+        assert "Incremental: 3 file(s) re-analyzed (3 changed + 0 dependent)" in output
+
+        # A commit with no index-visible change is incremental too.
+        self._commit(repo, "empty")
+        output = self._invoke(["analyze", "--embeddings", "off"])
+        assert "Incremental: 0 file(s) re-analyzed" in output
+        assert "git HEAD moved" not in self._invoke(["status"])
+
+    def test_status_reports_coupling_stale_after_head_move(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo, base = self._indexed_repo(tmp_path, monkeypatch)
+        assert "Deferred:" not in self._invoke(["status"])
+
+        new_head = self._commit_three_files(repo)
+        self._invoke(["analyze", "--embeddings", "off"])
+        status = self._invoke(["status"])
+        assert f"coupling: stale since {base[:7]}" in status
+        # Coupling keeps its baseline; drift diffs from the head the apply verified.
+        assert f"0 changed, 0 new source files since index @{new_head[:7]}" in status
+        assert f"(HEAD {new_head[:7]})" in status
+
+        self._invoke(["analyze", "--full", "--embeddings", "off"])
+        status = self._invoke(["status"])
+        assert "Deferred:" not in status
+        assert "coupling: stale" not in status
+        assert f"since index @{new_head[:7]}" in status
+
+    def test_status_lists_deferred_indexes_after_incremental(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo, _ = self._indexed_repo(tmp_path, monkeypatch)
+        (repo / "m5.py").write_text("def fn5():\n    return 105\n", encoding="utf-8")
+        self._invoke(["analyze", "--embeddings", "off"])
+
+        status = self._invoke(["status"])
+        deferred = next(line for line in status.splitlines() if "Deferred:" in line)
+        assert "vector index: dirty" in deferred
+        # The engine keeps FTS current on the apply's writes.
+        assert "search index" not in deferred
+        assert "coupling: stale" not in deferred  # HEAD did not move
+
+    def test_query_finds_symbol_added_incrementally(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """BM25 search sees a symbol from a commit right after an
+        incremental analyze, with no full rebuild."""
+        repo, _ = self._indexed_repo(tmp_path, monkeypatch)
+        self._commit_three_files(repo)
+        output = self._invoke(["analyze", "--embeddings", "off"])
+        assert "Incremental:" in output
+
+        assert "freshly_added" in self._invoke(["query", "freshly_added"])
+        assert "search index" not in self._invoke(["status"])
+
+    def test_exact_name_lookup_finds_symbol_added_incrementally(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo, _ = self._indexed_repo(tmp_path, monkeypatch)
+        self._commit_three_files(repo)
+        self._invoke(["analyze", "--embeddings", "off"])
+
+        assert "not found" not in self._invoke(["context", "freshly_added"])
+        assert "freshly_added" in self._invoke(["impact", "fn2"])
+        cypher = self._invoke(
+            ["cypher", "MATCH (n:Function) WHERE n.name = 'freshly_added' RETURN n.file_path"]
+        )
+        assert "m2.py" in cypher
+
+
+class TestDaemonFirstIndexHead:
+    """watch/serve startup's first index stamps the git head."""
+
+    @staticmethod
+    def _repo(tmp_path: Path, *, git: bool) -> Path:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / ".gitignore").write_text(".synaptiq/\n", encoding="utf-8")
+        (repo / "a.py").write_text("def alpha():\n    return 1\n", encoding="utf-8")
+        if git:
+            _git(repo, "init", "-q")
+            _git(repo, "config", "user.email", "t@example.com")
+            _git(repo, "config", "user.name", "t")
+            _git(repo, "config", "commit.gpgsign", "false")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-q", "-m", "a")
+        return repo
+
+    @staticmethod
+    def _first_index(repo: Path) -> Path:
+        from synaptiq.cli.main import _init_storage_with_index
+
+        data_dir = repo / ".synaptiq"
+        data_dir.mkdir()
+        storage = _init_storage_with_index(repo, data_dir)
+        try:
+            assert storage.read_manifest() is not None
+            return data_dir
+        finally:
+            storage.close()
+
+    def test_daemon_first_index_stamps_git_head(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from synaptiq.core import drift as drift_module
+
+        repo = self._repo(tmp_path, git=True)
+        head = _git(repo, "rev-parse", "HEAD")
+        data_dir = self._first_index(repo)
+
+        shas = json.loads((data_dir / "file_shas.json").read_text(encoding="utf-8"))
+        assert shas["git_head"] == head
+
+        drift_module._cache.clear()
+        monkeypatch.chdir(repo)
+        result = runner.invoke(app, ["status"])
+        assert result.exit_code == 0, result.output
+        assert f"0 changed, 0 new source files since index @{head[:7]}" in result.output
+        assert "by mtime" not in result.output
+
+    def test_daemon_first_index_without_git_keeps_null_head(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path, git=False)
+        data_dir = self._first_index(repo)
+
+        shas = json.loads((data_dir / "file_shas.json").read_text(encoding="utf-8"))
+        assert shas["git_head"] is None
+
+
+class TestReadRefresh:
+    """Opt-in incremental refresh before a read command."""
+
+    @pytest.fixture(autouse=True)
+    def _fresh_caches(self, monkeypatch: pytest.MonkeyPatch):
+        from synaptiq.core import drift as drift_module
+        from synaptiq.mcp import freshness as freshness_module
+
+        monkeypatch.delenv("SYNAPTIQ_MCP_FRESHNESS", raising=False)
+        monkeypatch.delenv("SYNAPTIQ_AUTO_REFRESH", raising=False)
+        self._caches = (drift_module._cache, freshness_module._cache)
+        self._clear()
+        yield
+        self._clear()
+
+    def _clear(self) -> None:
+        for cache in self._caches:
+            cache.clear()
+
+    def _invoke(self, argv: list[str]):
+        self._clear()
+        result = runner.invoke(app, argv)
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    def _indexed_repo(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        """A committed repo large enough that a two-file edit stays incremental."""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / ".gitignore").write_text(".synaptiq/\n", encoding="utf-8")
+        (repo / "a.py").write_text("def alpha():\n    return 1\n", encoding="utf-8")
+        (repo / "c.py").write_text(
+            "from a import alpha\n\n\ndef gamma():\n    return alpha()\n", encoding="utf-8"
+        )
+        for i in range(20):
+            (repo / f"filler_{i}.py").write_text(
+                f"def filler_{i}():\n    return {i}\n", encoding="utf-8"
+            )
+        _git(repo, "init", "-q")
+        _git(repo, "config", "user.email", "t@example.com")
+        _git(repo, "config", "user.name", "t")
+        _git(repo, "config", "commit.gpgsign", "false")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "a")
+        monkeypatch.chdir(repo)
+        self._invoke(["analyze", "--embeddings", "off"])
+        return repo
+
+    @staticmethod
+    def _add_delta(repo: Path) -> None:
+        """Add ``delta`` (new file) and make ``gamma`` call it."""
+        (repo / "d.py").write_text("def delta():\n    return 4\n", encoding="utf-8")
+        (repo / "c.py").write_text(
+            "from a import alpha\nfrom d import delta\n\n\ndef gamma():\n"
+            "    return alpha() + delta()\n",
+            encoding="utf-8",
+        )
+
+    @staticmethod
+    def _last_index(repo: Path) -> dict:
+        return json.loads((repo / ".synaptiq" / "meta.json").read_text())["last_index"]
+
+    def test_auto_refresh_finds_new_function(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = self._indexed_repo(tmp_path, monkeypatch)
+        stats_before = json.loads((repo / ".synaptiq" / "meta.json").read_text())["stats"]
+        self._add_delta(repo)
+        assert "gamma" not in self._invoke(["impact", "delta"])
+
+        monkeypatch.setenv("SYNAPTIQ_AUTO_REFRESH", "1")
+        out = self._invoke(["impact", "delta"])
+        assert "gamma" in out
+        assert "refreshed:" in out
+        assert "refresh skipped" not in out
+        assert self._last_index(repo)["mode"] == "incremental"
+        # The trailer describes the refreshed index, not the pre-refresh drift.
+        assert "0 changed, 0 new source files" in _last_line(out)
+        # An index built with embeddings off never starts the encoder.
+        assert not (repo / ".synaptiq" / "embed_worker.log").exists()
+        stats = json.loads((repo / ".synaptiq" / "meta.json").read_text())["stats"]
+        assert stats["embeddings"] == stats_before["embeddings"] == 0
+        assert stats["embedding_model"] == stats_before["embedding_model"]
+
+    def test_refresh_flag_finds_new_function(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = self._indexed_repo(tmp_path, monkeypatch)
+        self._add_delta(repo)
+        assert "gamma" in self._invoke(["impact", "delta", "--refresh"])
+
+    def test_refresh_skipped_when_lock_held(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from synaptiq.core.daemon.lock import LockManager
+
+        repo = self._indexed_repo(tmp_path, monkeypatch)
+        self._add_delta(repo)
+        monkeypatch.setenv("SYNAPTIQ_AUTO_REFRESH", "1")
+        holder = LockManager(repo / ".synaptiq")
+        assert holder.try_acquire() is not None
+        try:
+            out = self._invoke(["impact", "delta"])
+        finally:
+            holder.release()
+        assert f"refresh skipped: index locked by PID {os.getpid()}" in out
+        assert "gamma" not in out
+        assert "1 changed, 1 new source files" in _last_line(out)
+
+    def test_refresh_skipped_when_server_running(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from synaptiq.core.daemon.lock import LockManager
+
+        repo = self._indexed_repo(tmp_path, monkeypatch)
+        self._add_delta(repo)
+        monkeypatch.setenv("SYNAPTIQ_AUTO_REFRESH", "1")
+        monkeypatch.setattr("synaptiq.cli.main._healthy_server_socket", _real_healthy_server_socket)
+        monkeypatch.setattr(
+            "synaptiq.cli.main._call_tool_via_server", lambda _s, _t, _a: "From the server."
+        )
+        monkeypatch.setattr(
+            "synaptiq.cli.main._reindex_via_server",
+            MagicMock(side_effect=AssertionError("a refresh must never delegate")),
+        )
+        holder = LockManager(repo / ".synaptiq")
+        assert holder.try_acquire() is not None
+        holder.socket_path.touch()
+        try:
+            out = self._invoke(["impact", "delta"])
+        finally:
+            holder.release()
+        assert f"refresh skipped: server running (PID {os.getpid()})" in out
+        assert "From the server." in out
+
+    def test_refresh_skips_full_rebuild_verdict(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = self._indexed_repo(tmp_path, monkeypatch)
+        for i in range(20):
+            (repo / f"filler_{i}.py").write_text(
+                f"def filler_{i}():\n    return {i + 100}\n", encoding="utf-8"
+            )
+        monkeypatch.setenv("SYNAPTIQ_AUTO_REFRESH", "1")
+        before = (repo / ".synaptiq" / "meta.json").read_text()
+        out = self._invoke(["query", "filler_1"])
+        assert "refresh skipped: full rebuild needed (" in out
+        assert "run synaptiq analyze" in out
+        assert (repo / ".synaptiq" / "meta.json").read_text() == before
+
+    def test_concurrent_analyze_not_refused_during_plan(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An `analyze` started while the refresh plans runs; the refresh then stands down."""
+        from synaptiq.core.ingestion import pipeline
+
+        repo = self._indexed_repo(tmp_path, monkeypatch)
+        self._add_delta(repo)
+        monkeypatch.setenv("SYNAPTIQ_AUTO_REFRESH", "1")
+        real_run_incremental = pipeline.run_incremental
+        concurrent: list = []
+
+        def _plan_with_concurrent_analyze(*args, **kwargs):
+            outcome = real_run_incremental(*args, **kwargs)
+            if kwargs.get("apply") is False and not concurrent:
+                monkeypatch.delenv("SYNAPTIQ_AUTO_REFRESH")
+                concurrent.append(runner.invoke(app, ["analyze", "--embeddings", "off"]))
+            return outcome
+
+        monkeypatch.setattr(pipeline, "run_incremental", _plan_with_concurrent_analyze)
+        out = self._invoke(["impact", "delta"])
+        assert concurrent and concurrent[0].exit_code == 0, concurrent[0].output
+        assert "holds its lock" not in concurrent[0].output
+        assert "refresh skipped: index changed during refresh" in out
+        assert "gamma" in out  # the concurrent analyze's index answers
+
+    def test_refresh_skipped_when_index_changed_during_plan(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from synaptiq.core.ingestion import pipeline
+
+        repo = self._indexed_repo(tmp_path, monkeypatch)
+        self._add_delta(repo)
+        monkeypatch.setenv("SYNAPTIQ_AUTO_REFRESH", "1")
+        meta_path = repo / ".synaptiq" / "meta.json"
+        real_run_incremental = pipeline.run_incremental
+
+        def _plan_then_other_writer(*args, **kwargs):
+            outcome = real_run_incremental(*args, **kwargs)
+            meta = json.loads(meta_path.read_text())
+            meta["last_indexed_at"] = "2099-01-01T00:00:00+00:00"
+            meta_path.write_text(json.dumps(meta))
+            return outcome
+
+        monkeypatch.setattr(pipeline, "run_incremental", _plan_then_other_writer)
+        apply = MagicMock(side_effect=AssertionError("a stale plan must not be applied"))
+        monkeypatch.setattr(
+            "synaptiq.core.storage.ladybug_backend.LadybugBackend.apply_graph_delta", apply
+        )
+        out = self._invoke(["impact", "delta"])
+        assert "refresh skipped: index changed during refresh" in out
+        assert "gamma" not in out
+        apply.assert_not_called()
+
+    def test_refresh_error_still_answers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from synaptiq.core.ingestion import pipeline
+
+        repo = self._indexed_repo(tmp_path, monkeypatch)
+        self._add_delta(repo)
+        monkeypatch.setenv("SYNAPTIQ_AUTO_REFRESH", "1")
+        monkeypatch.setattr(
+            pipeline, "run_incremental", MagicMock(side_effect=ValueError("boom"))
+        )
+        out = self._invoke(["impact", "alpha"])
+        assert "refresh skipped: error (ValueError)" in out
+        assert "Traceback" not in out
+        assert "gamma" in out  # the read still answers from the current index
+        # The lock is released (release truncates the file instead of unlinking it).
+        from synaptiq.core.daemon.lock import LockManager
+
+        assert LockManager(repo / ".synaptiq").is_held() is False
+
+    def test_refresh_noop_without_drift(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._indexed_repo(tmp_path, monkeypatch)
+        monkeypatch.setenv("SYNAPTIQ_AUTO_REFRESH", "1")
+        acquire = MagicMock(side_effect=AssertionError("no drift must not take the lock"))
+        monkeypatch.setattr("synaptiq.core.daemon.lock.LockManager.try_acquire", acquire)
+        out = self._invoke(["query", "alpha"])
+        assert "refresh" not in out
+        acquire.assert_not_called()
+
+    def test_refresh_is_off_by_default(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = self._indexed_repo(tmp_path, monkeypatch)
+        self._add_delta(repo)
+        refresh = MagicMock()
+        monkeypatch.setattr("synaptiq.cli.main._refresh_before_read", refresh)
+        self._invoke(["impact", "delta"])
+        refresh.assert_not_called()
+
+    def test_refresh_never_runs_full_rebuild(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Neither a full-rebuild verdict nor a running server leads to a rebuild."""
+        from synaptiq.core.daemon.lock import LockManager
+        from synaptiq.core.storage.ladybug_backend import LadybugBackend
+
+        repo = self._indexed_repo(tmp_path, monkeypatch)
+        for i in range(20):
+            (repo / f"filler_{i}.py").write_text(
+                f"def filler_{i}():\n    return {i + 100}\n", encoding="utf-8"
+            )
+        monkeypatch.setenv("SYNAPTIQ_AUTO_REFRESH", "1")
+        forbidden = MagicMock(side_effect=AssertionError("a read must never rebuild"))
+        monkeypatch.setattr("synaptiq.core.ingestion.pipeline.run_pipeline", forbidden)
+        monkeypatch.setattr(LadybugBackend, "bulk_load", forbidden)
+        monkeypatch.setattr("synaptiq.cli.main._reindex_via_server", forbidden)
+        out = self._invoke(["query", "filler_1"])
+        assert "full rebuild needed" in out
+
+        monkeypatch.setattr("synaptiq.cli.main._healthy_server_socket", _real_healthy_server_socket)
+        monkeypatch.setattr(
+            "synaptiq.cli.main._call_tool_via_server", lambda _s, _t, _a: "From the server."
+        )
+        holder = LockManager(repo / ".synaptiq")
+        assert holder.try_acquire() is not None
+        holder.socket_path.touch()
+        try:
+            out = self._invoke(["query", "filler_1"])
+        finally:
+            holder.release()
+        assert "server running" in out
+        forbidden.assert_not_called()
 
 
 class TestSetup:

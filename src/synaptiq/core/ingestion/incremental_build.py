@@ -59,6 +59,9 @@ core** and **bounded-stale on the uncertain / genuinely-global fringe**, the
 staleness closed by the watcher's debounced consolidation (W3.2e owns that — this
 function never touches it):
 
+* **Cross-file links (REST)** are not built here: the re-parsed files' facts
+  ride their File nodes and ``refresh_cross_file_links`` re-joins every file
+  after the apply (replacing the D7 re-parsed-set-only deferral).
 * **Strict-equal (this function produces exactly a full rebuild's):** all
   re-parsed nodes and their parse-derived properties; CONTAINS; DEFINES; IMPORTS;
   EXTENDS / IMPLEMENTS / MIXES_IN; USES_TYPE; CALLS at confidence ≥ 0.8
@@ -71,14 +74,12 @@ function never touches it):
     (``is_entry_point`` / ``STEP_IN_PROCESS`` / Process nodes) — genuinely
     global and *discontinuous*; deferred (§9, D5). Re-parsed nodes therefore
     carry ``is_entry_point = False`` and gain no ``MEMBER_OF`` here.
-  - **FTS / HNSW vectors** — no incremental API on the engine; deferred (§7).
+  - **HNSW vectors** — no incremental API on the engine; deferred (§7). FTS is
+    *not* deferred: LadybugDB updates its FTS indexes on the apply's node
+    writes, so BM25 search is current after every apply.
   - **low-confidence fuzzy CALLS** (0.5 global-fuzzy, 0.3 weak-ref) *into
     unchanged files* — best-effort in the delta, reconciled at consolidation
     (§5.2, §11). Fuzzy edges *from* a re-parsed file are still refreshed.
-  - **rest_linking** — re-run over the re-parsed set only (D7): a re-parsed
-    caller links to a re-parsed endpoint, but a re-parsed caller → *unchanged*
-    endpoint (or vice-versa) is deferred. REST edges are a convenience edge, not
-    structural (§9).
   - **coupling** (``COUPLED_WITH``) — depends only on git history, untouched
     here; recomputed at consolidation iff ``git HEAD`` moved (§9, D8).
   - **``is_dead``** — recomputed *by the storage apply* (W3.2d
@@ -88,6 +89,14 @@ function never touches it):
     passes (override / protocol / alive-class / inner-function / Ruby-macro) that
     ``process_dead_code`` layers on top, nor does it see the deferred
     ``is_entry_point``; deadness that hinges on those converges at consolidation.
+
+Barrels: a carried barrel's ``export ... from`` IMPORTS edges are
+re-seeded from the previous manifest (``EdgeRef.reexports``) so a re-parsed
+caller still resolves through it; a barrel's re-exports are folded into its File
+signature, so retargeting one pulls its direct importers. The planner's barrel
+closure (``incremental._barrel_closure``) also pulls importers of every
+barrel that re-exports a changed file, transitively (A imports B, B re-exports C,
+C is retargeted -> A), and of a barrel whose unresolved re-export now resolves.
 
 An added file that *unchanged* files import is out of this function's hands: the
 plan decides the re-resolve set, and the current planner scopes dependents to the
@@ -104,20 +113,22 @@ from pathlib import PurePosixPath
 from synaptiq.core.graph.graph import KnowledgeGraph
 from synaptiq.core.graph.model import (
     GraphNode,
+    GraphRelationship,
     NodeLabel,
     RelType,
     generate_id,
 )
 from synaptiq.core.ingestion.calls import process_calls
+from synaptiq.core.ingestion.cross_file_links import collect_link_facts
 from synaptiq.core.ingestion.heritage import process_heritage
 from synaptiq.core.ingestion.imports import process_imports
 from synaptiq.core.ingestion.incremental import IncrementalPlan, build_current_manifest
 from synaptiq.core.ingestion.manifest import Manifest
 from synaptiq.core.ingestion.parser_phase import process_parsing
-from synaptiq.core.ingestion.rest_linking import process_rest_linking
 from synaptiq.core.ingestion.structure import process_structure
 from synaptiq.core.ingestion.types import process_types
 from synaptiq.core.ingestion.walker import FileEntry
+from synaptiq.core.ingestion.workspace import WorkspaceIndex
 from synaptiq.core.storage.base import EdgeRef, GraphDelta
 
 __all__ = ["build_incremental_delta"]
@@ -218,6 +229,42 @@ def _seed_global_stubs(
                 graph.add_node(stub)
 
 
+def _seed_carried_reexports(
+    graph: KnowledgeGraph, previous: Manifest, carry_paths: frozenset[str]
+) -> set[str]:
+    """Re-seed carried barrels' re-export IMPORTS edges as resolution scaffolding.
+
+    Call resolution follows ``export ... from`` edges out of an imported barrel
+    (:func:`~synaptiq.core.ingestion.calls._resolve_via_reexports`). A carried
+    barrel is not re-parsed, so its edges come from the previous manifest's
+    ``out_edges`` (``EdgeRef.reexports``). Only edges whose endpoints are both
+    present are added. Returns their ids so they are kept out of the delta —
+    the carried file still owns them in storage.
+    """
+    seeded: set[str] = set()
+    for path in carry_paths:
+        fm = previous.files.get(path)
+        if fm is None:
+            continue
+        for edge in fm.out_edges:
+            if edge.rel_type != RelType.IMPORTS.value or not edge.reexports:
+                continue
+            if graph.get_node(edge.src) is None or graph.get_node(edge.tgt) is None:
+                continue
+            rel_id = f"imports:{edge.src}->{edge.tgt}"
+            graph.add_relationship(
+                GraphRelationship(
+                    id=rel_id,
+                    type=RelType.IMPORTS,
+                    source=edge.src,
+                    target=edge.tgt,
+                    properties={"reexports": edge.reexports},
+                )
+            )
+            seeded.add(rel_id)
+    return seeded
+
+
 def build_incremental_delta(
     plan: IncrementalPlan,
     previous: Manifest,
@@ -225,6 +272,7 @@ def build_incremental_delta(
     *,
     tool_version: str = "",
     git_head: str | None = None,
+    workspace: WorkspaceIndex | None = None,
 ) -> tuple[GraphDelta, Manifest]:
     """Assemble a scoped :class:`GraphDelta` + the ``new`` :class:`Manifest`.
 
@@ -247,6 +295,8 @@ def build_incremental_delta(
         tool_version: synaptiq version stamped into the ``new`` manifest.
         git_head: ``HEAD`` sha stamped into the ``new`` manifest (coupling gate);
             not otherwise used here.
+        workspace: The workspace-package map of the current tree (bare JS/TS
+            specifier resolution); stamped into the ``new`` manifest.
 
     Returns:
         ``(delta, new_manifest)``. ``delta`` is empty-safe (all fields empty when
@@ -271,6 +321,7 @@ def build_incremental_delta(
     reparse_entries = [entry for entry in walk if entry.path in reparse_paths]
 
     graph = KnowledgeGraph()
+    graph.workspace = workspace
     process_structure(reparse_entries, graph)
     parse_data = process_parsing(reparse_entries, graph)
 
@@ -281,26 +332,30 @@ def build_incremental_delta(
 
     # --- 2. Seed the global symbol set so cross-file resolution is complete ----
     _seed_global_stubs(graph, previous, plan.files_unchanged_to_carry, real_ids)
+    seeded_rel_ids = _seed_carried_reexports(graph, previous, plan.files_unchanged_to_carry)
 
     # --- 3. Resolve outbound edges of the re-parse set (global index) ----------
     # Same phase order as run_pipeline: imports before calls (calls reads the
-    # freshly-created IMPORTS edges), rest_linking after calls (phase 5b, D7 —
-    # scoped both sides), heritage + types last.
+    # freshly-created IMPORTS edges), then the re-parsed files' cross-file link
+    # facts (joined after the apply by ``refresh_cross_file_links``), heritage +
+    # types last.
     process_imports(parse_data, graph)
     process_calls(parse_data, graph)
-    process_rest_linking(parse_data, graph)
+    collect_link_facts(parse_data, graph)
     process_heritage(parse_data, graph)
     process_types(parse_data, graph)
 
     # --- 4. Split the resolved mini-graph into real nodes vs. all edges --------
-    # Stubs carry no edges (only nodes were seeded) and every resolver edge
-    # originates from a re-parsed file, so ALL edges are fresh delta content and
-    # only real nodes are upserted. Build a clean graph (reals + edges, no stubs)
-    # for the manifest so stub sigs never pollute carried files' provenance.
+    # Stubs carry no edges except the re-seeded barrel re-exports (excluded
+    # here) and every resolver edge originates from a re-parsed file, so all
+    # other edges are fresh delta content and only real nodes are upserted.
+    # Build a clean graph (reals + edges, no stubs) for the manifest so stub
+    # sigs never pollute carried files' provenance.
     nodes_upsert = [node for node in graph.iter_nodes() if node.id in real_ids]
-    edges_add = list(graph.iter_relationships())
+    edges_add = [rel for rel in graph.iter_relationships() if rel.id not in seeded_rel_ids]
 
     clean_graph = KnowledgeGraph()
+    clean_graph.workspace = workspace
     for node in nodes_upsert:
         clean_graph.add_node(node)
     for rel in edges_add:

@@ -349,6 +349,21 @@ def test_serialize_preserves_edge_confidence_and_git_head():
     ]
 
 
+def test_coupling_stale_roundtrips_and_defaults_fresh_when_absent():
+    """The flag persists, and a manifest written before it existed
+    loads (no forced rebuild) with coupling fresh."""
+    im = IndexManifest(git_head="abc123", pending=IndexPending(coupling_stale=True))
+    loaded = load_manifest_from_rows(_index_row(im), [])
+    assert loaded is not None and loaded.index.pending.coupling_stale
+
+    version, data = serialize_index_manifest(IndexManifest(git_head="abc123"))
+    old = json.loads(data)
+    del old["pending"]["coupling_stale"]
+    loaded = load_manifest_from_rows([version, json.dumps(old)], [])
+    assert loaded is not None
+    assert loaded.index.pending.coupling_stale is False
+
+
 def test_load_missing_index_returns_none():
     assert load_manifest_from_rows(None, []) is None
 
@@ -455,3 +470,72 @@ def test_bulk_load_twice_refreshes_manifest(backend: LadybugBackend):
     assert loaded is not None
     assert set(loaded.files) == {"src/a.py"}
     assert loaded.files["src/a.py"].content_sha == content_sha("print('changed')\n")
+
+
+def test_manifest_version_bump_forces_full_rebuild(tmp_path: Path):
+    """An index stamped at manifest v1 (no CALLS provenance roles)
+    is fully rebuilt on the next analyze instead of mixing old and new roles."""
+    from synaptiq.core.ingestion.pipeline import run_incremental, run_pipeline, stamp_full_manifest
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "a.py").write_text("def a():\n    return 1\n", encoding="utf-8")
+
+    backend = LadybugBackend()
+    backend.initialize(tmp_path / "db")
+    try:
+        graph, _ = run_pipeline(root, None, skip_embeddings=True)
+        backend.bulk_load(graph)
+        stamp_full_manifest(backend, graph, tool_version="test", git_head="head0")
+        current = backend.read_manifest()
+        assert current is not None
+        assert not run_incremental(root, backend, tool_version="test").full_rebuild_required
+
+        current.index.manifest_version = 1
+        backend.write_manifest(current)
+        outcome = run_incremental(root, backend, tool_version="test")
+        assert outcome.full_rebuild_required
+    finally:
+        backend.close()
+
+
+def test_reexports_and_workspace_round_trip() -> None:
+    """Barrel re-export provenance and the workspace stamp round-trip."""
+    fm = FileManifest(
+        path="pkg/index.ts",
+        content_sha="abc",
+        language="typescript",
+        symbol_ids=["file:pkg/index.ts:"],
+        symbol_sigs={"file:pkg/index.ts:": "sig"},
+        out_edges=[
+            EdgeRef("imports", "file:pkg/index.ts:", "file:pkg/a.ts:", 1.0, "*"),
+            EdgeRef("imports", "file:pkg/index.ts:", "file:pkg/b.ts:", 1.0),
+        ],
+    )
+    index = IndexManifest(workspace_fingerprint="fp", workspace_packages={"pkg": "@scope/pkg"})
+    version, data = serialize_index_manifest(index)
+    loaded = load_manifest_from_rows([version, data], [serialize_file_manifest(fm)])
+    assert loaded is not None
+    assert loaded.files["pkg/index.ts"].out_edges == fm.out_edges
+    assert loaded.index.workspace_fingerprint == "fp"
+    assert loaded.index.workspace_packages == {"pkg": "@scope/pkg"}
+
+
+def test_reexports_change_file_identity() -> None:
+    """Retargeting a barrel's ``export * from`` changes its File signature."""
+
+    def sig(reexports: list[str]) -> str:
+        g = KnowledgeGraph()
+        g.add_node(
+            GraphNode(
+                id="file:pkg/index.ts:",
+                label=NodeLabel.FILE,
+                name="index.ts",
+                file_path="pkg/index.ts",
+                content="x",
+                properties={"reexports": reexports},
+            )
+        )
+        return build_manifest(g).files["pkg/index.ts"].symbol_sigs["file:pkg/index.ts:"]
+
+    assert sig(["./a|*"]) != sig(["./b|*"])

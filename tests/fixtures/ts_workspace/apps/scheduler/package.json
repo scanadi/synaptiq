@@ -1,0 +1,8 @@
+{
+  "name": "@acme/scheduler",
+  "exports": {
+    ".": {
+      "import": "./dist/index.js"
+    }
+  }
+}

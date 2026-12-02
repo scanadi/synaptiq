@@ -907,3 +907,165 @@ class TestRunPipelineCouplingFailureContainment:
             time.sleep(0.02)
         lingering = [t.name for t in threading.enumerate() if t.name.startswith("synaptiq-gitlog")]
         assert lingering == [], f"orphaned git-log worker thread(s): {lingering}"
+
+
+# ---------------------------------------------------------------------------
+# Function-valued object properties
+# ---------------------------------------------------------------------------
+
+_TS_OBJECT_FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "ts_object_properties"
+
+
+def _copy_ts_object_fixture(tmp_path: Path) -> Path:
+    import shutil
+
+    repo = tmp_path / "repo"
+    shutil.copytree(_TS_OBJECT_FIXTURE, repo)
+    return repo
+
+
+def test_impact_passes_through_object_property_symbol(
+    tmp_path: Path, storage: LadybugBackend
+) -> None:
+    repo = _copy_ts_object_fixture(tmp_path)
+    run_pipeline(repo, storage, skip_embeddings=True)
+
+    hits = storage.traverse_with_depth(
+        "function:packages/auth/subscription-sync.ts:upsertSubscriptionFromStripe", 4
+    )
+    by_id = {h.node.id: h for h in hits}
+    on_event = by_id["method:packages/auth/plugin.ts:plugin.onEvent"]
+    assert on_event.depth == 1
+    registrar = by_id["function:packages/auth/plugin.ts:createStripeAuthPlugin"]
+    assert (registrar.depth, registrar.role) == (2, "register")
+    # ...and on past the registrar to its own caller.
+    assert by_id["function:packages/auth/index.ts:buildAuth"].depth == 3
+
+
+def test_incremental_edit_keeps_object_property_graph_equivalent(tmp_path: Path) -> None:
+    from synaptiq.core.ingestion.pipeline import run_incremental, stamp_full_manifest
+    from tests.core import incremental_equivalence_utils as equiv
+
+    repo = _copy_ts_object_fixture(tmp_path)
+    inc = LadybugBackend()
+    inc.initialize(tmp_path / "inc_db")
+    oracle = LadybugBackend()
+    oracle.initialize(tmp_path / "oracle_db")
+    try:
+        graph, _ = run_pipeline(repo, None, skip_embeddings=True)
+        inc.bulk_load(graph)
+        stamp_full_manifest(inc, graph, tool_version="test", git_head=None)
+
+        plugin = repo / "packages/auth/plugin.ts"
+        plugin.write_text(
+            plugin.read_text().replace(
+                "          break;\n        default:",
+                "          break;\n        case \"x\":\n          await checkMembership(event);\n"
+                "          break;\n        default:",
+            )
+        )
+        outcome = run_incremental(
+            repo, inc, tool_version="test", git_head=None, now=None, apply=True
+        )
+        assert outcome.full_rebuild_required is False
+        inc_graph = inc.load_graph()
+
+        full, _ = run_pipeline(repo, None, skip_embeddings=True)
+        oracle.bulk_load(full)
+        equiv.assert_strict_equivalence(inc_graph, oracle.load_graph(), context="object methods")
+
+        on_event = inc_graph.get_node("method:packages/auth/plugin.ts:plugin.onEvent")
+        assert on_event is not None and on_event.is_dead is False
+        assert inc_graph.has_incoming(
+            "function:packages/auth/plugin.ts:checkMembership", RelType.CALLS
+        )
+    finally:
+        inc.close()
+        oracle.close()
+
+
+def test_incremental_bare_call_never_resolves_to_carried_object_property(
+    tmp_path: Path,
+) -> None:
+    """Carried files enter the incremental graph as id-only stubs; the bare-name
+    filter must still skip their object-literal members, like a full build."""
+    from synaptiq.core.ingestion.pipeline import run_incremental, stamp_full_manifest
+    from tests.core import incremental_equivalence_utils as equiv
+
+    repo = _copy_ts_object_fixture(tmp_path)
+    caller = repo / "apps/server/status.ts"
+    caller.write_text("export function poll() {\n  return getStripeBillingStatus();\n}\n")
+    inc = LadybugBackend()
+    inc.initialize(tmp_path / "inc_db")
+    oracle = LadybugBackend()
+    oracle.initialize(tmp_path / "oracle_db")
+    try:
+        graph, _ = run_pipeline(repo, None, skip_embeddings=True)
+        inc.bulk_load(graph)
+        stamp_full_manifest(inc, graph, tool_version="test", git_head=None)
+
+        caller.write_text(caller.read_text() + "// touched\n")
+        outcome = run_incremental(
+            repo, inc, tool_version="test", git_head=None, now=None, apply=True
+        )
+        assert outcome.full_rebuild_required is False
+        inc_graph = inc.load_graph()
+
+        full, _ = run_pipeline(repo, None, skip_embeddings=True)
+        oracle.bulk_load(full)
+        equiv.assert_strict_equivalence(inc_graph, oracle.load_graph(), context="object methods")
+        target = "method:apps/server/billing.ts:billingRouter.getStripeBillingStatus"
+        assert not any(
+            r.target == target and r.source.startswith("function:apps/server/status.ts")
+            for r in inc_graph.get_relationships_by_type(RelType.CALLS)
+        )
+    finally:
+        inc.close()
+        oracle.close()
+
+
+class TestWriteMetaAtomic:
+    """meta.json is replaced atomically."""
+
+    @staticmethod
+    def _result():
+        from synaptiq.core.ingestion.pipeline import PipelineResult
+
+        result = PipelineResult()
+        result.files = 3
+        return result
+
+    def test_write_meta_replaces_atomically(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import os as _os
+
+        replaced: list[tuple[str, str]] = []
+        real_replace = _os.replace
+
+        def _replace(src, dst):
+            replaced.append((str(src), str(dst)))
+            real_replace(src, dst)
+
+        monkeypatch.setattr("os.replace", _replace)
+        write_meta(tmp_path, tmp_path, self._result())
+        assert len(replaced) == 1
+        src, dst = replaced[0]
+        assert Path(dst) == tmp_path / "meta.json"
+        assert Path(src).parent == tmp_path
+        assert json.loads((tmp_path / "meta.json").read_text())["stats"]["files"] == 3
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["meta.json"]
+
+    def test_write_meta_failure_keeps_old_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "meta.json").write_text('{"old": true}\n', encoding="utf-8")
+
+        def _fail(_fd):
+            raise OSError("disk full")
+
+        monkeypatch.setattr("os.fsync", _fail)
+        with pytest.raises(OSError):
+            write_meta(tmp_path, tmp_path, self._result())
+        assert json.loads((tmp_path / "meta.json").read_text()) == {"old": True}
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["meta.json"]

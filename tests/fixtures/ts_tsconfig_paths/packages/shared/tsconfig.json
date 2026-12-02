@@ -1,0 +1,8 @@
+{
+  "compilerOptions": {
+    // This package shadows the workspace package with a local copy.
+    "paths": {
+      "@acme/contracts": ["./types/contracts"]
+    }
+  }
+}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 from enum import Enum
@@ -84,6 +85,7 @@ def _reason_phrase(reason: str) -> str:
         REASON_FILE_RATIO,
         REASON_SYMBOL_RATIO,
         REASON_VERSION_MISMATCH,
+        REASON_WORKSPACE_CHANGED,
     )
     from synaptiq.core.ingestion.pipeline import REASON_FORCED_FULL, REASON_NO_MANIFEST
 
@@ -92,6 +94,7 @@ def _reason_phrase(reason: str) -> str:
         REASON_NO_MANIFEST: "no prior index",
         REASON_VERSION_MISMATCH: "manifest version mismatch",
         REASON_CORRUPT_MANIFEST: "manifest inconsistent",
+        REASON_WORKSPACE_CHANGED: "workspace package.json changed",
         REASON_FILE_RATIO: "too many files changed",
         REASON_SYMBOL_RATIO: "too many symbols changed",
         REASON_TIER_CHANGED: "embedding model changed",
@@ -108,8 +111,12 @@ def _stored_embedding_model(data_dir: Path) -> str:
     if not meta_path.exists():
         return ""
     try:
-        return str(json.loads(meta_path.read_text(encoding="utf-8")).get("stats", {}).get(
-            "embedding_model", "") or "")
+        return str(
+            json.loads(meta_path.read_text(encoding="utf-8"))
+            .get("stats", {})
+            .get("embedding_model", "")
+            or ""
+        )
     except (ValueError, OSError):
         return ""
 
@@ -133,8 +140,6 @@ def _run_analyze_incremental(
     job — embeddings per mode, meta, the output line, and (lazy) the worker spawn —
     close storage, and return, so the caller returns without touching the full path.
     """
-    import time as _time
-
     from synaptiq import __version__
     from synaptiq.core.embeddings.embedder import embeddable_node_count
     from synaptiq.core.embeddings.lazy_worker import spawn_lazy_worker, stamp_inline_complete
@@ -142,6 +147,7 @@ def _run_analyze_incremental(
     from synaptiq.core.ingestion.pipeline import (
         IncrementalOutcome,
         build_incremental_result,
+        index_started_at,
         load_previous_embeddings,
         run_incremental,
     )
@@ -154,7 +160,9 @@ def _run_analyze_incremental(
         if stored_model and stored_model != tier_name:
             return IncrementalOutcome(full_rebuild_required=True, reason=REASON_TIER_CHANGED)
 
+    # Both stamps are taken before the walk.
     head = current_git_head(repo_path)
+    started_at = index_started_at()
     with Progress(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
@@ -173,7 +181,9 @@ def _run_analyze_incremental(
             repair_inbound=False,
             force_full=full,
             git_head=head,
-            now=_time.time(),
+            # No wall-clock consolidation gate on the CLI: a full
+            # rebuild comes only from the change-volume gates or --full.
+            now=None,
             apply=True,
             progress_callback=on_progress,
         )
@@ -222,6 +232,8 @@ def _run_analyze_incremental(
         changed_files=outcome.changed_files,
         dependents=outcome.dependents,
         symbols_updated=outcome.symbols_updated,
+        index=outcome.new_manifest.index if outcome.new_manifest else None,
+        indexed_at=started_at,
     )
 
     console.print()
@@ -289,7 +301,12 @@ def _print_phase_timing_table(phase_timings: dict, total_seconds: float) -> None
 
 def _load_storage(repo_path: Path | None = None) -> "LadybugBackend":  # noqa: F821
     """Load the LadybugDB backend for the given or current repo."""
-    from synaptiq.core.storage.ladybug_backend import is_lock_error, open_with_recovery
+    from synaptiq.core.storage.ladybug_backend import is_checkpoint_pending_error, is_lock_error
+    from synaptiq.core.storage.read_wait import (
+        READ_LOCK_WAIT_SECONDS,
+        lock_holder,
+        open_read_only_with_wait,
+    )
 
     target = (repo_path or Path.cwd()).resolve()
     # The on-disk index path is kept as ``.synaptiq/kuzu`` deliberately: an
@@ -303,18 +320,29 @@ def _load_storage(repo_path: Path | None = None) -> "LadybugBackend":  # noqa: F
         )
         raise typer.Exit(code=1)
 
+    def _announce(exc: BaseException) -> None:
+        _stderr_console.print(
+            f"[dim]Index is locked by {lock_holder(exc)}; waiting up to "
+            f"{READ_LOCK_WAIT_SECONDS:g}s...[/dim]"
+        )
+
     try:
-        storage = open_with_recovery(
-            db_path,
-            target / ".synaptiq" / "meta.json",
-            read_only=True,
+        storage = open_read_only_with_wait(
+            db_path, target / ".synaptiq" / "meta.json", on_wait=_announce
         )
     except RuntimeError as exc:
+        if is_checkpoint_pending_error(exc):
+            console.print(
+                "[red]Error:[/red] Another process is finishing a write to the index "
+                f"(checkpoint pending); waited {READ_LOCK_WAIT_SECONDS:g}s. Retry shortly; "
+                "if no synaptiq process is running, run 'synaptiq analyze' to complete it."
+            )
+            raise typer.Exit(code=1) from exc
         if is_lock_error(exc):
             console.print(
-                "[red]Error:[/red] The database is locked by a running "
-                "`synaptiq serve` instance and it could not be reached "
-                "over its socket. Stop the server or retry."
+                f"[red]Error:[/red] The index is locked by {lock_holder(exc)}, which is "
+                f"writing to it; waited {READ_LOCK_WAIT_SECONDS:g}s. Retry once "
+                "the write finishes."
             )
             raise typer.Exit(code=1) from exc
         # A stale index from the former KuzuDB backend (single-file LadybugDB
@@ -356,7 +384,189 @@ def _call_tool_via_server(socket_path: str, tool: str, arguments: dict) -> str:
     return asyncio.run(_do())
 
 
-def _run_read_tool(tool: str, arguments: dict) -> str:
+#: Opt-in switch for :func:`_refresh_before_read` on every read command.
+AUTO_REFRESH_ENV = "SYNAPTIQ_AUTO_REFRESH"
+
+_REFRESH_OPTION_HELP = (
+    "Apply an incremental index refresh first (also SYNAPTIQ_AUTO_REFRESH=1). "
+    "Skipped, never waited for, when the index is locked, a server runs, or a "
+    "full rebuild would be needed."
+)
+
+
+def _refresh_skipped(why: str) -> None:
+    _stderr_console.print(f"refresh skipped: {why}", markup=False, highlight=False)
+
+
+def _refresh_before_read(repo_path: Path) -> None:
+    """Opt-in incremental refresh before a read command.
+
+    Never waits on another writer and never runs a full rebuild: a running
+    server (its socket reindex always rebuilds), a held lock, or a full-rebuild
+    verdict each skip with one ``refresh skipped: ...`` line on stderr. No drift
+    means no work and no lock. The walk, reparse and plan run with no lock and no
+    write handle (``run_incremental(apply=False)``, as the watcher does), so a
+    concurrent ``analyze`` is never refused because of a refresh. Only then is
+    the lock file tried once, non-blocking; the index is re-checked against the
+    manifest the plan was built from (another writer may have committed in the
+    meantime), and the read-write window is only the open, the delta apply, the
+    manifest write. Embeddings follow the index's stored
+    mode: an index without vectors never starts the encoder; one with vectors
+    keeps its tier (``build_incremental_result`` carries it) and gets the
+    background worker for the changed symbols only.
+    """
+    from synaptiq import __version__
+    from synaptiq.core import drift as drift_mod
+    from synaptiq.core.daemon.lock import LockManager
+    from synaptiq.core.ingestion.coupling import current_git_head
+    from synaptiq.core.ingestion.pipeline import index_started_at, run_incremental
+
+    data_dir = repo_path / ".synaptiq"
+    db_path = data_dir / "kuzu"
+    meta_path = data_dir / "meta.json"
+    if not db_path.exists() or not meta_path.exists():
+        return  # the read itself reports the missing index
+
+    lock_mgr = LockManager(data_dir)
+    existing = lock_mgr.read_existing()
+    if existing is not None and not existing.is_stale() and Path(existing.socket).exists():
+        _refresh_skipped(f"server running (PID {existing.pid})")
+        return
+    # Cheap probe before the drift scan, walk and plan: with many agents a
+    # held lock is common, and the refresh would be refused at apply anyway.
+    if lock_mgr.is_held():
+        holder = lock_mgr.read_existing()
+        who = f"PID {holder.pid}" if holder is not None else "another process"
+        _refresh_skipped(f"index locked by {who}")
+        return
+
+    drift = drift_mod.safe_compute_drift(repo_path, data_dir)
+    code_clean = (
+        drift is not None
+        and drift.confirmed
+        and not drift.unknown
+        and not (drift.changed or drift.new or drift.deleted)
+    )
+    if code_clean:
+        return  # nothing changed since the index
+
+    # Plan with no lock: read the stored manifest, drop the handle, compute.
+    stamp = _last_indexed_stamp(meta_path)
+    reader = _refresh_open(db_path, meta_path, read_only=True)
+    if reader is None:
+        return
+    try:
+        previous = reader.read_manifest()
+    finally:
+        reader.close()
+
+    # Both stamps are taken before the walk.
+    head = current_git_head(repo_path)
+    started_at = index_started_at()
+    outcome = run_incremental(
+        repo_path,
+        reader,  # closed; unused because *previous* is supplied
+        tool_version=__version__,
+        repair_inbound=False,
+        previous=previous,
+        git_head=head,
+        now=None,
+        apply=False,
+    )
+    if outcome.full_rebuild_required:
+        _refresh_skipped(
+            f"full rebuild needed ({_reason_phrase(outcome.reason)}), run synaptiq analyze"
+        )
+        return
+    if outcome.changed_files == 0:
+        return
+
+    if lock_mgr.try_acquire() is None:
+        holder = lock_mgr.read_existing()
+        if holder is not None and not holder.is_stale():
+            _refresh_skipped(f"index locked by PID {holder.pid}")
+        else:
+            _refresh_skipped("index locked by another process")
+        return
+    try:
+        _apply_refresh(repo_path, data_dir, db_path, outcome, previous, stamp, started_at)
+    finally:
+        lock_mgr.release()
+        # The answer's freshness line must describe the refreshed index, not
+        # the drift cached a moment ago.
+        drift_mod._cache.pop(str(data_dir), None)
+
+
+def _last_indexed_stamp(meta_path: Path) -> str | None:
+    try:
+        return json.loads(meta_path.read_text(encoding="utf-8")).get("last_indexed_at")
+    except (OSError, ValueError):
+        return None
+
+
+def _refresh_open(db_path: Path, meta_path: Path, **kwargs):
+    """Open the index once for a refresh; ``None`` (with a skip line) on a lock."""
+    from synaptiq.core.storage.ladybug_backend import is_lock_error, open_with_recovery
+    from synaptiq.core.storage.read_wait import lock_holder
+
+    try:
+        return open_with_recovery(db_path, meta_path, **kwargs)
+    except RuntimeError as exc:
+        if is_lock_error(exc):
+            _refresh_skipped(f"index locked by {lock_holder(exc)}")
+            return None
+        raise
+
+
+def _apply_refresh(repo_path, data_dir, db_path, outcome, previous, stamp, started_at) -> None:
+    """Apply a planned refresh while holding the lock file, if the index is unchanged."""
+    from synaptiq.core.embeddings.embedder import embeddable_node_count
+    from synaptiq.core.embeddings.lazy_worker import spawn_lazy_worker
+    from synaptiq.core.ingestion.pipeline import build_incremental_result
+
+    meta_path = data_dir / "meta.json"
+    if _last_indexed_stamp(meta_path) != stamp:
+        _refresh_skipped("index changed during refresh")
+        return
+    writer = _refresh_open(db_path, meta_path, build_fts_indexes=False)
+    if writer is None:
+        return
+    try:
+        # Authoritative re-check: the delta is only valid against the
+        # manifest it was planned from.
+        if writer.read_manifest() != previous:
+            _refresh_skipped("index changed during refresh")
+            return
+        writer.apply_graph_delta(outcome.delta)
+        writer.write_manifest(outcome.new_manifest)
+    finally:
+        writer.close()
+
+    result = build_incremental_result(data_dir, outcome)
+    _write_meta(
+        data_dir,
+        repo_path,
+        result,
+        mode="incremental",
+        reason=outcome.reason,
+        changed_files=outcome.changed_files,
+        dependents=outcome.dependents,
+        symbols_updated=outcome.symbols_updated,
+        index=outcome.new_manifest.index,
+        indexed_at=started_at,
+    )
+    _stderr_console.print(
+        f"refreshed: {outcome.changed_files} file(s) changed, "
+        f"{outcome.symbols_updated} symbol(s) updated",
+        markup=False,
+        highlight=False,
+    )
+    if result.embeddings > 0 and result.embedding_model:
+        if embeddable_node_count(outcome.upsert_graph()) > 0:
+            spawn_lazy_worker(repo_path)
+
+
+def _run_read_tool(tool: str, arguments: dict, *, refresh: bool = False) -> str:
     """Run a read-only tool locally, or via a running server's socket.
 
     While ``synaptiq serve --watch`` holds the database read-write, LadybugDB
@@ -371,9 +581,21 @@ def _run_read_tool(tool: str, arguments: dict) -> str:
     """
     from synaptiq.mcp.token_budget import strip_metadata
 
+    if refresh or os.environ.get(AUTO_REFRESH_ENV) == "1":
+        try:
+            _refresh_before_read(Path.cwd().resolve())
+        except Exception as exc:
+            # A refresh is best-effort: the read still answers from the index.
+            import logging
+
+            logging.getLogger(__name__).debug("index refresh failed", exc_info=True)
+            _refresh_skipped(f"error ({type(exc).__name__})")
+
     data_dir = Path.cwd().resolve() / ".synaptiq"
     socket_path = _healthy_server_socket(data_dir)
-    if socket_path is not None:
+    # `analyze` and bare `watch` hold the lock file too but never listen on its
+    # socket path; only a server that created its socket is worth dialing.
+    if socket_path is not None and Path(socket_path).exists():
         try:
             result = _call_tool_via_server(socket_path, tool, arguments)
             return strip_metadata(result)
@@ -557,6 +779,16 @@ def analyze(
     lock_info = lock_mgr.try_acquire()
     if lock_info is None:
         existing = lock_mgr.read_existing()
+        if existing is not None and not existing.is_stale() and not Path(existing.socket).exists():
+            # Another `analyze` or a bare `watch` holds the lock without a
+            # socket: there is no server to delegate to, and the live holder's
+            # lock must never be cleaned up or stolen.
+            console.print(
+                f"[red]Error:[/red] Another synaptiq process (PID {existing.pid}) is "
+                "indexing or watching this repository and holds its lock. Retry once "
+                "it finishes."
+            )
+            raise typer.Exit(code=1)
         if existing is not None and not existing.is_stale():
             # Server is running — delegate reindex via its Unix socket. Daemons
             # embed synchronously (lazy is a CLI-analyze concept), so lazy/sync
@@ -598,8 +830,13 @@ def analyze(
         # (--full, no/invalid manifest, ratio blowout, or a due consolidation)
         # falls through to the full path below with its reason surfaced.
         incremental_outcome = _run_analyze_incremental(
-            repo_path, data_dir, storage, full=full, mode=mode,
-            tier_name=tier_name, profile=profile,
+            repo_path,
+            data_dir,
+            storage,
+            full=full,
+            mode=mode,
+            tier_name=tier_name,
+            profile=profile,
         )
         if not incremental_outcome.full_rebuild_required:
             return
@@ -616,6 +853,12 @@ def analyze(
         if mode is EmbeddingsMode.lazy:
             previous_embeddings = load_previous_embeddings(storage)
 
+        # Both stamps are taken before the walk.
+        from synaptiq.core.ingestion.coupling import current_git_head
+        from synaptiq.core.ingestion.pipeline import index_started_at
+
+        full_head = current_git_head(repo_path)
+        full_started_at = index_started_at()
         result: PipelineResult | None = None
         with Progress(
             SpinnerColumn(),
@@ -665,16 +908,20 @@ def analyze(
             else:
                 pending_embeddings = embeddable_node_count(graph)
 
-        # W3.2e: stamp the manifest's git_head (bulk_load left it None) so the D8
-        # coupling gate has a baseline, and record that this run took the full path.
+        # W3.2e: stamp the manifest's git_head (bulk_load left it None) so the
+        # coupling-staleness check has a baseline, and record that this run took the full path.
         from synaptiq import __version__ as _tool_version
-        from synaptiq.core.ingestion.coupling import current_git_head
         from synaptiq.core.ingestion.pipeline import stamp_full_manifest
 
-        stamp_full_manifest(
-            storage, graph, tool_version=_tool_version, git_head=current_git_head(repo_path)
+        stamp_full_manifest(storage, graph, tool_version=_tool_version, git_head=full_head)
+        _write_meta(
+            data_dir,
+            repo_path,
+            result,
+            mode="full",
+            reason=full_reason,
+            indexed_at=full_started_at,
         )
-        _write_meta(data_dir, repo_path, result, mode="full", reason=full_reason)
 
         console.print()
         if mode is EmbeddingsMode.lazy:
@@ -838,6 +1085,29 @@ def _format_embeddings_status(data_dir: Path, stats: dict) -> str | None:
     return None
 
 
+def _format_deferred(state: object) -> str:
+    """``status`` line for what incremental applies left stale.
+
+    ``""`` when nothing is deferred or the meta predates ``index_state``.
+    """
+    if not isinstance(state, dict):
+        return ""
+    parts: list[str] = []
+    if state.get("coupling_stale"):
+        head = state.get("coupling_head")
+        parts.append(f"coupling: stale since {head[:7] if isinstance(head, str) else '?'}")
+    for key, label in (
+        ("hnsw_dirty", "vector index"),
+        ("community_dirty", "communities"),
+        ("process_dirty", "processes"),
+    ):
+        if state.get(key):
+            parts.append(f"{label}: dirty")
+    if not parts:
+        return ""
+    return "; ".join(parts) + " (refreshed by 'synaptiq analyze --full')"
+
+
 @app.command()
 def status() -> None:
     """Show index status for current repository."""
@@ -875,6 +1145,21 @@ def status() -> None:
                 detail += f" ({_reason_phrase(reason)})"
         console.print(f"  Last analyze:   {detail}")
 
+    deferred = _format_deferred(meta.get("index_state"))
+    if deferred:
+        console.print(f"  Deferred:       {deferred}", markup=False)
+
+    from synaptiq.core.drift import format_drift, safe_compute_drift
+
+    drift = safe_compute_drift(repo_path, data_dir)
+    if drift is None:
+        drift_line = "unknown (drift check failed)"
+    else:
+        drift_line = format_drift(drift) or (
+            "unknown (index predates per-file hashes; run 'synaptiq analyze .')"
+        )
+    console.print(f"  Drift:          {drift_line}", markup=False)
+
     console.print(f"  Files:          {stats.get('files', '?')}")
     console.print(f"  Symbols:        {stats.get('symbols', '?')}")
     console.print(f"  Relationships:  {stats.get('relationships', '?')}")
@@ -899,7 +1184,7 @@ def list_repos() -> None:
     from synaptiq.mcp.tools import handle_list_repos
 
     result = handle_list_repos()
-    console.print(result)
+    console.print(result, markup=False, soft_wrap=True)
 
 
 @app.command()
@@ -936,45 +1221,61 @@ def clean(
 def query(
     q: str = typer.Argument(..., help="Search query for the knowledge graph."),
     limit: int = typer.Option(20, "--limit", "-n", help="Maximum number of results."),
+    refresh: bool = typer.Option(False, "--refresh", help=_REFRESH_OPTION_HELP),
 ) -> None:
     """Search the knowledge graph."""
-    result = _run_read_tool("synaptiq_query", {"query": q, "limit": limit})
-    console.print(result)
+    result = _run_read_tool("synaptiq_query", {"query": q, "limit": limit}, refresh=refresh)
+    console.print(result, markup=False, soft_wrap=True)
 
 
 @app.command()
 def context(
     name: str = typer.Argument(..., help="Symbol name to inspect."),
+    refresh: bool = typer.Option(False, "--refresh", help=_REFRESH_OPTION_HELP),
 ) -> None:
     """Show 360-degree view of a symbol."""
-    result = _run_read_tool("synaptiq_context", {"symbol": name})
-    console.print(result)
+    result = _run_read_tool("synaptiq_context", {"symbol": name}, refresh=refresh)
+    console.print(result, markup=False, soft_wrap=True)
 
 
 @app.command()
 def impact(
     target: str = typer.Argument(..., help="Symbol to analyze blast radius for."),
     depth: int = typer.Option(3, "--depth", "-d", help="Traversal depth."),
+    min_confidence: float = typer.Option(
+        0.0,
+        "--min-confidence",
+        help="Omit rows whose path confidence (product along the best path) is below this.",
+    ),
+    refresh: bool = typer.Option(False, "--refresh", help=_REFRESH_OPTION_HELP),
 ) -> None:
     """Show blast radius of changing a symbol."""
-    result = _run_read_tool("synaptiq_impact", {"symbol": target, "depth": depth})
-    console.print(result)
+    result = _run_read_tool(
+        "synaptiq_impact",
+        {"symbol": target, "depth": depth, "min_confidence": min_confidence},
+        refresh=refresh,
+    )
+    # markup=False: rows carry literal "[heuristic]" tags Rich would swallow.
+    console.print(result, markup=False, soft_wrap=True)
 
 
 @app.command(name="dead-code")
-def dead_code() -> None:
+def dead_code(
+    refresh: bool = typer.Option(False, "--refresh", help=_REFRESH_OPTION_HELP),
+) -> None:
     """List all detected dead code."""
-    result = _run_read_tool("synaptiq_dead_code", {})
-    console.print(result)
+    result = _run_read_tool("synaptiq_dead_code", {}, refresh=refresh)
+    console.print(result, markup=False, soft_wrap=True)
 
 
 @app.command()
 def cypher(
     query: str = typer.Argument(..., help="Raw Cypher query to execute."),
+    refresh: bool = typer.Option(False, "--refresh", help=_REFRESH_OPTION_HELP),
 ) -> None:
     """Execute raw Cypher against the knowledge graph."""
-    result = _run_read_tool("synaptiq_cypher", {"query": query})
-    console.print(result)
+    result = _run_read_tool("synaptiq_cypher", {"query": query}, refresh=refresh)
+    console.print(result, markup=False, soft_wrap=True)
 
 
 @app.command()
@@ -1162,23 +1463,61 @@ def serve(
     data_dir.mkdir(parents=True, exist_ok=True)
 
     lock_mgr = LockManager(data_dir)
-    lock_info = lock_mgr.try_acquire()
-
-    if lock_info is None:
-        # Another instance holds the lock — check if healthy or stale.
-        existing = lock_mgr.read_existing()
-        if existing is not None and existing.is_stale():
-            lock_mgr.force_cleanup()
-            lock_info = lock_mgr.try_acquire()
-
-    if lock_info is not None:
+    role, info = _resolve_serve_role(lock_mgr)
+    if role == "primary":
         _serve_primary(repo_path, data_dir, lock_mgr, transport=transport, host=host, port=port)
+    elif role == "proxy":
+        _serve_proxy(info.socket, repo_path, data_dir)
+    elif info is None:
+        print("Error: cannot read lock info from primary", file=sys.stderr)
+        raise typer.Exit(code=1)
     else:
-        existing = existing or lock_mgr.read_existing()
+        print(
+            f"Error: the index lock is held by PID {info.pid}, which is not a server "
+            "(an analyze or a refresh); retry once it finishes.",
+            file=sys.stderr,
+        )
+        raise typer.Exit(code=1)
+
+
+def _resolve_serve_role(lock_mgr) -> tuple[str | None, object]:
+    """Become ``"primary"`` (lock taken) or ``"proxy"`` (a server's socket exists).
+
+    A live holder without a socket (``analyze``, a read refresh) or a lock file
+    caught mid-write is waited for with the shared bounded backoff
+    (``read_wait``), never stolen. Returns ``(None, last_lock_info)`` on timeout.
+    """
+    from synaptiq.core.storage.read_wait import READ_LOCK_WAIT_SECONDS, poll_with_backoff
+
+    last: list = [None]
+
+    def _attempt():
+        info = lock_mgr.try_acquire()
+        if info is not None:
+            return "primary", info
+        existing = lock_mgr.read_existing()
+        last[0] = existing
         if existing is None:
-            print("Error: cannot read lock info from primary", file=sys.stderr)
-            raise typer.Exit(code=1)
-        _serve_proxy(existing.socket, repo_path, data_dir)
+            return None  # lock file mid-write
+        if existing.is_stale():
+            lock_mgr.force_cleanup()
+            info = lock_mgr.try_acquire()
+            return ("primary", info) if info is not None else None
+        if Path(existing.socket).exists():
+            return "proxy", existing
+        return None
+
+    def _announce() -> None:
+        holder = f"PID {last[0].pid}" if last[0] is not None else "another process"
+        print(
+            f"Index lock held by {holder}; waiting up to {READ_LOCK_WAIT_SECONDS:g}s...",
+            file=sys.stderr,
+        )
+
+    found = poll_with_backoff(_attempt, on_wait=_announce)
+    if found is None:
+        return None, last[0]
+    return found
 
 
 def _init_storage_with_index(repo_path: Path, data_dir: Path, *, output=console):
@@ -1209,7 +1548,17 @@ def _init_storage_with_index(repo_path: Path, data_dir: Path, *, output=console)
                 _last_phase[0] = phase
                 _phase_start[0] = now
 
-        _, result = run_pipeline(repo_path, storage, full=True, progress_callback=_on_progress)
+        from synaptiq import __version__ as _tool_version
+        from synaptiq.core.ingestion.coupling import current_git_head
+        from synaptiq.core.ingestion.pipeline import index_started_at, stamp_full_manifest
+
+        # Both stamps are taken before the walk.
+        head = current_git_head(repo_path)
+        started_at = index_started_at()
+        graph, result = run_pipeline(repo_path, storage, full=True, progress_callback=_on_progress)
+        # Stamp git_head (bulk_load left it None), as analyze does, so drift and
+        # the coupling baseline have a head.
+        stamp_full_manifest(storage, graph, tool_version=_tool_version, git_head=head)
 
         if _last_phase[0] is not None:
             elapsed = _time.monotonic() - _phase_start[0]
@@ -1219,7 +1568,7 @@ def _init_storage_with_index(repo_path: Path, data_dir: Path, *, output=console)
             f"[bold green]Done[/bold green] — {result.files} files, "
             f"{result.symbols} symbols in {result.duration_seconds:.1f}s"
         )
-        _write_meta(data_dir, repo_path, result)
+        _write_meta(data_dir, repo_path, result, indexed_at=started_at)
 
     return storage
 
@@ -1516,6 +1865,7 @@ class _PrimaryRuntime:
             from synaptiq.core.ingestion.pipeline import (
                 build_full_index,
                 commit_full_index,
+                index_started_at,
                 load_previous_embeddings,
                 stamp_full_manifest,
             )
@@ -1534,6 +1884,9 @@ class _PrimaryRuntime:
                     if skip_embeddings
                     else await asyncio.to_thread(load_previous_embeddings, storage)
                 )
+                # Both stamps are taken before the walk.
+                head = await asyncio.to_thread(current_git_head, repo_path)
+                started_at = index_started_at()
                 graph, embeddings, result = await asyncio.to_thread(
                     build_full_index,
                     repo_path,
@@ -1545,7 +1898,6 @@ class _PrimaryRuntime:
                     # meta.json, same as the watcher's own routine rebuilds.
                     tier=params.get("embedding_model"),
                 )
-                head = await asyncio.to_thread(current_git_head, repo_path)
 
                 async def _locked_commit() -> None:
                     # Generous acquisition timeout: a single read dispatch may
@@ -1566,7 +1918,14 @@ class _PrimaryRuntime:
                         resident_manifest[0] = None
 
                 await asyncio.shield(_locked_commit())
-                _write_meta(data_dir, repo_path, result, mode="full", reason=reason)
+                _write_meta(
+                    data_dir,
+                    repo_path,
+                    result,
+                    mode="full",
+                    reason=reason,
+                    indexed_at=started_at,
+                )
                 if not skip_embeddings:
                     # 2.0.4 (BUG 2): this daemon reindex just did a synchronous
                     # embed-store (commit_full_index above) — a stale sentinel

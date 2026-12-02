@@ -52,15 +52,17 @@ class TestLockManagerAcquire:
         finally:
             mgr1.release()
 
-    def test_release_removes_lock_and_socket(self, tmp_path: Path) -> None:
+    def test_release_empties_lock_and_removes_socket(self, tmp_path: Path) -> None:
+        """Release truncates the lock file (never unlinks it) and drops the socket."""
         data_dir = tmp_path / ".synaptiq"
         mgr = LockManager(data_dir)
         mgr.try_acquire()
         # Create a dummy socket file so release() can remove it.
         mgr.socket_path.touch()
         mgr.release()
-        assert not (data_dir / "synaptiq.lock").exists()
+        assert (data_dir / "synaptiq.lock").read_text() == ""
         assert not mgr.socket_path.exists()
+        assert mgr.read_existing() is None
 
     def test_creates_data_dir_if_missing(self, tmp_path: Path) -> None:
         data_dir = tmp_path / "deep" / "nested" / ".synaptiq"
@@ -114,3 +116,66 @@ class TestLockManagerRead:
         info = LockInfo(pid=99999, socket="/tmp/fake.sock", started_at="2025-01-01T00:00:00")
         with patch("os.kill", side_effect=PermissionError):
             assert info.is_stale() is False
+
+
+
+
+class TestLockManagerSingleHolder:
+    """At most one live holder, whatever the cleanup paths do."""
+
+    def test_force_cleanup_never_unlinks_a_live_lock(self, tmp_path: Path) -> None:
+        data_dir = tmp_path / ".synaptiq"
+        holder = LockManager(data_dir)
+        assert holder.try_acquire() is not None
+        holder.socket_path.touch()
+        try:
+            # The holder's empty-file window between ftruncate and write.
+            (data_dir / "synaptiq.lock").write_text("")
+            assert LockManager(data_dir).read_existing() is None
+            LockManager(data_dir).force_cleanup()
+            assert (data_dir / "synaptiq.lock").exists()
+            assert holder.socket_path.exists()
+            assert LockManager(data_dir).try_acquire() is None
+        finally:
+            holder.release()
+
+    def test_release_keeps_the_lock_inode(self, tmp_path: Path) -> None:
+        """A process that opened the lock file before a release still contends
+        with newcomers on the same file."""
+        import fcntl
+
+        data_dir = tmp_path / ".synaptiq"
+        holder = LockManager(data_dir)
+        assert holder.try_acquire() is not None
+        early_fd = os.open(str(data_dir / "synaptiq.lock"), os.O_RDWR)
+        try:
+            holder.release()
+            fcntl.flock(early_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert LockManager(data_dir).try_acquire() is None
+        finally:
+            os.close(early_fd)
+
+    def test_force_cleanup_removes_a_dead_holders_socket(self, tmp_path: Path) -> None:
+        data_dir = tmp_path / ".synaptiq"
+        data_dir.mkdir()
+        mgr = LockManager(data_dir)
+        stale = {"pid": 99999999, "socket": str(mgr.socket_path), "started_at": "2025-01-01"}
+        (data_dir / "synaptiq.lock").write_text(json.dumps(stale))
+        mgr.socket_path.touch()
+        mgr.force_cleanup()
+        assert not mgr.socket_path.exists()
+        assert (data_dir / "synaptiq.lock").exists()
+        assert mgr.try_acquire() is not None
+        mgr.release()
+
+    def test_release_without_holding_touches_nothing(self, tmp_path: Path) -> None:
+        data_dir = tmp_path / ".synaptiq"
+        holder = LockManager(data_dir)
+        assert holder.try_acquire() is not None
+        holder.socket_path.touch()
+        try:
+            LockManager(data_dir).release()
+            assert holder.socket_path.exists()
+            assert LockManager(data_dir).read_existing() is not None
+        finally:
+            holder.release()

@@ -50,6 +50,7 @@ except ImportError:  # pragma: no cover - exercised in CSV-only environments
     pa = None  # type: ignore[assignment]
     _HAS_PYARROW = False
 
+from synaptiq.core.graph.edge_roles import coalesce_call_edges
 from synaptiq.core.graph.graph import KnowledgeGraph
 from synaptiq.core.graph.model import GraphNode, GraphRelationship, NodeLabel
 from synaptiq.core.ingestion.manifest import (
@@ -60,7 +61,13 @@ from synaptiq.core.ingestion.manifest import (
     serialize_file_manifest,
     serialize_index_manifest,
 )
-from synaptiq.core.storage.base import EdgeRef, GraphDelta, NodeEmbedding, SearchResult
+from synaptiq.core.storage.base import (
+    EdgeRef,
+    GraphDelta,
+    NodeEmbedding,
+    SearchResult,
+    TraversalHit,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -256,13 +263,27 @@ class NativeWALRecoveryError(RuntimeError):
     """LadybugDB crashed while replaying an orphan write-ahead log."""
 
 
+class WALProbeBusyError(RuntimeError):
+    """Another process holds the WAL probe lock; :func:`is_lock_error` accepts it."""
+
+
 @contextmanager
-def _wal_recovery_lock(db_path: Path) -> Iterator[None]:
-    """Serialize WAL probes across CLI processes for one database."""
+def _wal_recovery_lock(db_path: Path, *, blocking: bool = True) -> Iterator[None]:
+    """Serialize WAL probes across CLI processes for one database.
+
+    With ``blocking=False`` a probe already running elsewhere raises
+    :class:`WALProbeBusyError` instead of waiting for it.
+    """
     lock_path = Path(str(db_path) + _WAL_RECOVERY_LOCK_SUFFIX)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise WALProbeBusyError(
+                f"Another process is checking write-ahead log recovery for {db_path} "
+                "(the probe lock is held); retry shortly — the index was left untouched"
+            ) from exc
         yield
     finally:
         try:
@@ -271,7 +292,7 @@ def _wal_recovery_lock(db_path: Path) -> Iterator[None]:
             os.close(fd)
 
 
-def _probe_wal_recovery(db_path: Path) -> None:
+def _probe_wal_recovery(db_path: Path, *, wait: bool = True) -> None:
     """Contain native crashes while LadybugDB replays an orphan WAL.
 
     LadybugDB normally removes ``.wal`` after a successful checkpoint. An
@@ -280,13 +301,18 @@ def _probe_wal_recovery(db_path: Path) -> None:
     exception. The child contains that failure. A marker prevents concurrent
     CLI readers from each repeating the same native crash while the recovery
     wrapper removes the derived index.
+
+    Readers pass ``wait=False``: waiting for another process's probe gains
+    them nothing (it either removes the WAL or hits a live writer's lock), so
+    a busy probe lock raises a lock error for the caller to retry rather than
+    queueing every concurrent reader behind it.
     """
     wal_path = Path(str(db_path) + ".wal")
     failed_path = Path(str(db_path) + _WAL_RECOVERY_FAILED_SUFFIX)
     if not wal_path.exists() and not failed_path.exists():
         return
 
-    with _wal_recovery_lock(db_path):
+    with _wal_recovery_lock(db_path, blocking=wait):
         if failed_path.exists():
             raise NativeWALRecoveryError(f"LadybugDB previously crashed while replaying {wal_path}")
         if not wal_path.exists():
@@ -361,9 +387,23 @@ def is_lock_error(exc: BaseException) -> bool:
     ``"Lock is held by PID ..."``, with a broad ``"lock"`` fallback so a
     reworded lock message is never misread as corruption (fail-safe: keep the
     index rather than wipe it).
+
+    A read-only open while a writer checkpoints fails with ``"Cannot open
+    database in read-only mode while checkpoint recovery is pending"``; that is
+    the same busy-writer condition (see :func:`is_checkpoint_pending_error`).
     """
     msg = str(exc).lower()
-    return "lock on file" in msg or "lock is held" in msg or "lock" in msg
+    return (
+        "lock on file" in msg
+        or "lock is held" in msg
+        or "lock" in msg
+        or is_checkpoint_pending_error(exc)
+    )
+
+
+def is_checkpoint_pending_error(exc: BaseException) -> bool:
+    """True when a read-only open was refused because a checkpoint is still pending."""
+    return "checkpoint recovery is pending" in str(exc).lower()
 
 
 # Verified LadybugDB messages for a derived index that is genuinely unreadable
@@ -575,7 +615,7 @@ class LadybugBackend:
 
         limits = current_limits()
         self._db_path = path
-        _probe_wal_recovery(path)
+        _probe_wal_recovery(path, wait=not read_only)
         # 0 for either cap means the engine's library default (all cores /
         # default buffer pool) — the interactive profile resolves to that.
         self._db = ladybug.Database(
@@ -786,7 +826,7 @@ class LadybugBackend:
         source/target table pair; atomic and error-surfacing exactly like
         :meth:`add_nodes`.
         """
-        self._write_batch(rels, self._insert_relationship)
+        self._write_batch(coalesce_call_edges(rels), self._insert_relationship)
 
     def _write_batch(self, items: list[Any], insert_one: Callable[[Any], None]) -> None:
         """Run ``insert_one`` over ``items`` inside one explicit transaction.
@@ -954,9 +994,10 @@ class LadybugBackend:
              symbols, reusing ``process_dead_code``'s exemption predicate
              (imported, not forked): dead iff zero incoming CALLS and not exempt.
 
-        FTS, the HNSW vector index, communities and processes are intentionally
-        left stale here and reconciled at consolidation — the same deferral
-        precedent as ``apply_reindex`` (W1.2); no rebuild happens on this path.
+        The HNSW vector index, communities and processes are intentionally left
+        stale here and reconciled at consolidation — the same deferral precedent
+        as ``apply_reindex`` (W1.2); no rebuild happens on this path. FTS needs
+        none: the engine updates its FTS indexes on these node writes.
         The dead-recount reads run on the write connection so they observe the
         edge changes just applied within this same transaction.
         """
@@ -978,7 +1019,7 @@ class LadybugBackend:
             self._delete_nodes_by_id(delta.nodes_remove)
             for node in delta.nodes_upsert:
                 self._insert_node(node)
-            for rel in delta.edges_add:
+            for rel in coalesce_call_edges(delta.edges_add):
                 self._insert_relationship(rel)
             self._recount_dead(delta.dead_recount)
             conn.execute("COMMIT")
@@ -1138,7 +1179,7 @@ class LadybugBackend:
                 neighbors = self._get_neighbors_batch(conn, current_ids, direction)
 
                 next_ids: list[str] = []
-                for node in neighbors:
+                for _from_id, node, _conf, _role in neighbors:
                     if node.id not in visited:
                         visited.add(node.id)
                         result_list.append(node)
@@ -1153,9 +1194,13 @@ class LadybugBackend:
         conn: ladybug.Connection,
         node_ids: list[str],
         direction: str,
-    ) -> list[GraphNode]:
-        """Get all CALLS neighbors of *node_ids* in a single query per table."""
-        nodes: list[GraphNode] = []
+    ) -> list[tuple[str, GraphNode, float, str]]:
+        """Get all CALLS neighbors of *node_ids* in a single query per table.
+
+        Returns ``(frontier_id, neighbor, edge_confidence, edge_role)`` per edge;
+        a missing confidence reads as 1.0 and a ``NULL`` role as ``""``.
+        """
+        nodes: list[tuple[str, GraphNode, float, str]] = []
         ids_by_table: dict[str, list[str]] = {}
         for nid in node_ids:
             table = _table_for_id(nid)
@@ -1167,19 +1212,20 @@ class LadybugBackend:
                 query = (
                     f"MATCH (caller)-[r:CodeRelation]->(callee:{table}) "
                     f"WHERE callee.id IN $ids AND r.rel_type = 'calls' "
-                    f"RETURN {_node_columns('caller')}"
+                    f"RETURN {_node_columns('caller')}, callee.id, r.confidence, r.role"
                 )
             else:
                 query = (
                     f"MATCH (caller:{table})-[r:CodeRelation]->(callee) "
                     f"WHERE caller.id IN $ids AND r.rel_type = 'calls' "
-                    f"RETURN {_node_columns('callee')}"
+                    f"RETURN {_node_columns('callee')}, caller.id, r.confidence, r.role"
                 )
             try:
                 for row in self._drain(conn.execute(query, parameters={"ids": ids})):
-                    node = self._row_to_node(row)
+                    node = self._row_to_node(row[:-3])
                     if node is not None:
-                        nodes.append(node)
+                        conf = float(row[-2]) if row[-2] is not None else 1.0
+                        nodes.append((str(row[-3]), node, conf, str(row[-1] or "")))
             except Exception:
                 logger.debug("_get_neighbors_batch failed for table %s", table, exc_info=True)
 
@@ -1187,30 +1233,58 @@ class LadybugBackend:
 
     def traverse_with_depth(
         self, start_id: str, depth: int, direction: str = "callers"
-    ) -> list[tuple[GraphNode, int]]:
-        """Like :meth:`traverse` but returns ``(node, hop_distance)`` pairs."""
+    ) -> list[TraversalHit]:
+        """Like :meth:`traverse` but returns one :class:`TraversalHit` per node.
+
+        A node keeps its BFS (shortest-hop) depth, but its confidence is the
+        best product over *every* path of at most *depth* hops (hop-bounded
+        relaxation), so a weak short edge cannot mask a stronger longer path
+        and ``--min-confidence`` filters on the best path. ``role``
+        and ``edge_confidence`` are that best path's last hop. Each level only
+        re-expands nodes whose confidence improved; the result does not depend
+        on query row order, and ties prefer the smaller role string (a direct
+        call, ``""``, wins).
+        """
         start_table = _table_for_id(start_id)
         if start_table is None:
             return []
 
-        visited: set[str] = {start_id}
-        result_list: list[tuple[GraphNode, int]] = []
-        current_ids: list[str] = [start_id]
+        best: dict[str, TraversalHit] = {}
+        # Level whose path set each node's current best (role tie-breaks only
+        # compete among paths of the same length).
+        best_level: dict[str, int] = {}
+        order: list[str] = []
+        # Confidence of each frontier node via a path of exactly the previous
+        # level's hop count — the snapshot keeps every path within *depth* hops.
+        frontier: dict[str, float] = {start_id: 1.0}
 
         with self._read_conn() as conn:
             for level in range(1, depth + 1):
-                if not current_ids:
+                if not frontier:
                     break
-                neighbors = self._get_neighbors_batch(conn, current_ids, direction)
-                next_ids: list[str] = []
-                for node in neighbors:
-                    if node.id not in visited:
-                        visited.add(node.id)
-                        result_list.append((node, level))
-                        next_ids.append(node.id)
-                current_ids = next_ids
+                neighbors = self._get_neighbors_batch(conn, list(frontier), direction)
+                improved: dict[str, float] = {}
+                for from_id, node, edge_conf, role in neighbors:
+                    if node.id == start_id:
+                        continue
+                    conf = frontier[from_id] * edge_conf
+                    prev = best.get(node.id)
+                    if prev is None:
+                        best[node.id] = TraversalHit(node, level, conf, role, edge_conf)
+                        order.append(node.id)
+                    elif conf > prev.confidence or (
+                        conf == prev.confidence
+                        and role < prev.role
+                        and best_level[node.id] == level
+                    ):
+                        best[node.id] = TraversalHit(node, prev.depth, conf, role, edge_conf)
+                    else:
+                        continue
+                    best_level[node.id] = level
+                    improved[node.id] = max(conf, improved.get(node.id, 0.0))
+                frontier = improved
 
-        return result_list
+        return [best[nid] for nid in order]
 
     def get_callers_with_confidence(self, node_id: str) -> list[tuple[GraphNode, float]]:
         """Return callers paired with the CALLS edge confidence score."""
@@ -1813,6 +1887,9 @@ class LadybugBackend:
         live_path = self._db_path
         tmp_path = live_path.with_name(live_path.name + ".rebuild")
 
+        from synaptiq.core.drift import remove_file_shas, write_file_shas
+
+        remove_file_shas(live_path.parent)
         self._remove_db_files(tmp_path)
         builder = LadybugBackend()
         # Skip building FTS indexes on the empty schema — rebuild_fts_indexes()
@@ -1828,7 +1905,7 @@ class LadybugBackend:
             # Stamp a fresh incremental-indexing manifest into the builder DB so
             # it rides the swap into the live index (W3.2a). Best-effort — it
             # never raises, so it cannot abort the build.
-            builder._write_full_manifest(graph)
+            manifest = builder._write_full_manifest(graph)
         except BaseException:
             builder.close()
             self._remove_db_files(tmp_path)
@@ -1846,6 +1923,8 @@ class LadybugBackend:
             if artifact.exists():
                 artifact.replace(Path(str(live_path) + suffix))
         self.initialize(live_path)
+        if manifest is not None:
+            write_file_shas(live_path.parent, manifest)
 
     def rebuild_fts_indexes(self) -> None:
         """Drop and recreate FTS indexes for every searchable node table.
@@ -2077,9 +2156,13 @@ class LadybugBackend:
         and step_number — so e.g. USES_TYPE edges with different roles between
         the same pair survive (mirrors the in-memory relationship ID
         semantics). Shared by the CSV and Arrow bulk paths.
+
+        CALLS edges are first coalesced to one per ``(source, target)`` with
+        merged provenance roles (:func:`coalesce_call_edges`), matching the
+        one-row-per-pair ``MERGE`` of the incremental path.
         """
         by_pair: dict[tuple[str, str], list[GraphRelationship]] = {}
-        for rel in graph.iter_relationships():
+        for rel in coalesce_call_edges(graph.iter_relationships()):
             src_table = _table_for_id(rel.source)
             dst_table = _table_for_id(rel.target)
             if src_table and dst_table:
@@ -2488,6 +2571,11 @@ class LadybugBackend:
         write connection, so callers serialize via the external lock.
         """
         assert self._conn is not None
+        shas_dir = self._file_shas_dir()
+        if shas_dir is not None:
+            from synaptiq.core.drift import remove_file_shas
+
+            remove_file_shas(shas_dir)
         self._reset_manifest_file_table()
         self._reset_manifest_index_table()
         # Drop LadybugDB's per-connection caches staled by the resets above,
@@ -2501,6 +2589,20 @@ class LadybugBackend:
             f"CREATE (im:{_MANIFEST_INDEX_TABLE} {{id: $id, manifest_version: $v, data: $d}})",
             parameters={"id": _MANIFEST_SINGLETON_ID, "v": version, "d": data},
         )
+        if shas_dir is not None:
+            from synaptiq.core.drift import write_file_shas
+
+            write_file_shas(shas_dir, manifest)
+
+    def _file_shas_dir(self) -> Path | None:
+        """Where the drift sha file mirrors this DB's manifest, or ``None``.
+
+        ``None`` for :meth:`bulk_load`'s ``.rebuild`` builder: its manifest is
+        not live until the swap, so ``bulk_load`` writes the file after it.
+        """
+        if self._db_path is None or self._db_path.name.endswith(".rebuild"):
+            return None
+        return self._db_path.parent
 
     def _write_manifest_file_rows(self, rows: list[list[Any]]) -> None:
         """Bulk-write FileManifest rows into the freshly-reset (empty) table.
@@ -2572,7 +2674,7 @@ class LadybugBackend:
                 },
             )
 
-    def _write_full_manifest(self, graph: KnowledgeGraph) -> None:
+    def _write_full_manifest(self, graph: KnowledgeGraph) -> Manifest | None:
         """Build a fresh manifest from *graph* and persist it — best-effort.
 
         Called by :meth:`bulk_load` on the ``.rebuild`` builder so every full
@@ -2586,13 +2688,16 @@ class LadybugBackend:
         try:
             from synaptiq import __version__
 
-            self.write_manifest(build_manifest(graph, tool_version=__version__))
+            manifest = build_manifest(graph, tool_version=__version__)
+            self.write_manifest(manifest)
         except Exception:
             logger.warning(
                 "manifest build/write failed during bulk_load; the next analyze "
                 "will fall back to a full rebuild",
                 exc_info=True,
             )
+            return None
+        return manifest
 
     def read_manifest(self) -> Manifest | None:
         """Load the stored manifest, or ``None`` to force a full rebuild.
@@ -2726,6 +2831,10 @@ class LadybugBackend:
         and which would accumulate permanently once periodic full wipes stop. On
         a fresh database (the ``bulk_load`` fallback) every MERGE is a create,
         so behaviour there is unchanged.
+
+        ``SET`` overwrites the stored ``role``: callers coalesce CALLS edges per
+        pair (merging roles) before inserting, and a pair is only re-inserted
+        after its previous row was removed, so the incoming row is authoritative.
 
         Runs inside :meth:`_write_batch`'s transaction; an execution error
         propagates so the batch can roll back atomically. A relationship

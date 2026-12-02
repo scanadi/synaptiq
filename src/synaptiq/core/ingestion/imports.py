@@ -21,6 +21,7 @@ from synaptiq.core.graph.model import (
     generate_id,
 )
 from synaptiq.core.ingestion.parser_phase import FileParseData
+from synaptiq.core.ingestion.workspace import WorkspaceIndex
 from synaptiq.core.parsers.base import ImportInfo
 
 logger = logging.getLogger(__name__)
@@ -77,6 +78,31 @@ def importable_identities(path: str) -> set[str]:
     return forms
 
 
+def merge_symbols(existing: str, names: list[str]) -> str:
+    """Merge another import statement's *names* into an edge's ``symbols`` value.
+
+    ``symbols`` is a comma list in first-seen order; ``""`` means the pair is a
+    wildcard/whole-module import (a statement with no names), which a later
+    named statement never narrows.
+    """
+    if not existing or not names:
+        return ""
+    merged = existing.split(",")
+    merged.extend(n for n in names if n not in merged)
+    return ",".join(merged)
+
+
+def merge_reexports(existing: str, names: list[str]) -> str:
+    """Merge a re-export statement's *names* into an edge's ``reexports`` value.
+
+    ``reexports`` is a sorted comma list of re-exported names, with ``*`` for a
+    wildcard ``export * from`` (a statement with no names).
+    """
+    merged = {n for n in existing.split(",") if n}
+    merged.update(names or ["*"])
+    return ",".join(sorted(merged))
+
+
 def build_file_index(graph: KnowledgeGraph) -> dict[str, str]:
     """Build an index mapping file paths to their graph node IDs.
 
@@ -118,6 +144,7 @@ def resolve_import_path(
     source_roots: set[str] | None = None,
     ruby_basename_index: _RubyBasenameIndex | None = None,
     go_package_index: _GoPackageIndex | None = None,
+    workspace: WorkspaceIndex | None = None,
 ) -> str | None:
     """Resolve an import statement to the target file's node ID.
 
@@ -138,6 +165,8 @@ def resolve_import_path(
             :func:`process_imports`) should build one instance and pass it
             to every call so the underlying basename index is built at most
             once. When omitted, a throwaway instance is created per call.
+        workspace: Optional workspace-package map used to resolve bare JS/TS
+            specifiers (``@scope/pkg``, ``@scope/pkg/sub``) to in-repo files.
 
     Returns:
         The node ID of the resolved target file, or ``None`` if the import
@@ -148,7 +177,7 @@ def resolve_import_path(
     if language == "python":
         return _resolve_python(importing_file, import_info, file_index, source_roots)
     if language in ("typescript", "javascript"):
-        return _resolve_js_ts(importing_file, import_info, file_index)
+        return _resolve_js_ts(importing_file, import_info, file_index, workspace)
     if language == "ruby":
         return _resolve_ruby(importing_file, import_info, file_index, ruby_basename_index)
     if language == "go":
@@ -168,6 +197,7 @@ def _resolve_import_targets(
     source_roots: set[str] | None,
     ruby_basename_index: _RubyBasenameIndex | None,
     go_package_index: _GoPackageIndex | None,
+    workspace: WorkspaceIndex | None = None,
 ) -> list[str]:
     """Return **all** target file node IDs an import resolves to.
 
@@ -181,7 +211,8 @@ def _resolve_import_targets(
     if _detect_language(importing_file) == "go":
         return _resolve_go(import_info, file_index, go_package_index)
     single = resolve_import_path(
-        importing_file, import_info, file_index, source_roots, ruby_basename_index
+        importing_file, import_info, file_index, source_roots, ruby_basename_index,
+        workspace=workspace,
     )
     return [single] if single else []
 
@@ -201,7 +232,6 @@ def process_imports(
     """
     file_index = build_file_index(graph)
     source_roots = _detect_source_roots(file_index)
-    seen: set[tuple[str, str]] = set()
     # Shared across the whole run: the underlying basename->candidates index
     # is built at most once, lazily, on the first Ruby require that falls
     # through to the autoload-convention fallback (see _RubyBasenameIndex).
@@ -209,6 +239,10 @@ def process_imports(
     # Shared across the run for Go package resolution (built lazily on the
     # first Go import; see _GoPackageIndex).
     go_package_index = _GoPackageIndex(file_index)
+    workspace = graph.workspace
+    # One IMPORTS edge per (source, target) pair; kept so a later re-export
+    # statement for the same pair can still mark it (barrel following in calls).
+    edges_by_pair: dict[tuple[str, str], GraphRelationship] = {}
 
     for fpd in parse_data:
         source_file_id = generate_id(NodeLabel.FILE, fpd.file_path)
@@ -221,7 +255,7 @@ def process_imports(
         for imp in fpd.parse_result.imports:
             target_ids = _resolve_import_targets(
                 fpd.file_path, imp, file_index, source_roots,
-                ruby_basename_index, go_package_index,
+                ruby_basename_index, go_package_index, workspace,
             )
             if not target_ids:
                 if imp.module:
@@ -234,20 +268,25 @@ def process_imports(
                     continue
 
                 pair = (source_file_id, target_id)
-                if pair in seen:
-                    continue
-                seen.add(pair)
-
-                rel_id = f"imports:{source_file_id}->{target_id}"
-                graph.add_relationship(
-                    GraphRelationship(
-                        id=rel_id,
+                rel = edges_by_pair.get(pair)
+                if rel is None:
+                    rel = GraphRelationship(
+                        id=f"imports:{source_file_id}->{target_id}",
                         type=RelType.IMPORTS,
                         source=source_file_id,
                         target=target_id,
                         properties={"symbols": ",".join(imp.names)},
                     )
-                )
+                    edges_by_pair[pair] = rel
+                    graph.add_relationship(rel)
+                else:
+                    rel.properties["symbols"] = merge_symbols(
+                        rel.properties["symbols"], imp.names
+                    )
+                if imp.is_reexport:
+                    rel.properties["reexports"] = merge_reexports(
+                        rel.properties.get("reexports", ""), imp.names
+                    )
 
         if unresolved:
             source_node = graph.get_node(source_file_id)
@@ -373,16 +412,20 @@ def _resolve_js_ts(
     importing_file: str,
     import_info: ImportInfo,
     file_index: dict[str, str],
+    workspace: WorkspaceIndex | None = None,
 ) -> str | None:
     """Resolve a JavaScript/TypeScript import to a file node ID.
 
     Relative imports (starting with ``./`` or ``../``) are resolved against
-    the importing file's directory.  Bare specifiers (e.g. ``'express'``)
-    are treated as external and return ``None``.
+    the importing file's directory.  Bare specifiers resolve through the
+    *workspace* package map (``@scope/pkg`` -> that package's entry file);
+    one with no in-repo package (``'express'``) is external and returns ``None``.
     """
     module = import_info.module
 
     if not module.startswith("."):
+        if workspace:
+            return workspace.resolve(module, file_index, importing_file)
         return None
 
     base = PurePosixPath(importing_file).parent

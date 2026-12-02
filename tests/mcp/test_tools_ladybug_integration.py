@@ -246,3 +246,93 @@ class TestEveryToolAgainstRealLadybug:
     def test_dead_code_resource(self, storage: LadybugBackend) -> None:
         result = get_dead_code_list(storage)
         assert "unused_helper" in result
+
+
+# ---------------------------------------------------------------------------
+# Impact provenance + path confidence
+# ---------------------------------------------------------------------------
+
+
+def _chain_graph() -> KnowledgeGraph:
+    """``top -> mid -> target``, ``fuzzy_top -> fuzzy (0.5) -> target`` and
+    ``client --REST--> list_items -> target``."""
+    g = KnowledgeGraph()
+    names = ["target", "mid", "top", "fuzzy", "fuzzy_top", "list_items", "client"]
+    for i, name in enumerate(names, 1):
+        g.add_node(
+            GraphNode(
+                id=f"function:app.py:{name}",
+                label=NodeLabel.FUNCTION,
+                name=name,
+                file_path="app.py",
+                start_line=i * 10,
+                end_line=i * 10 + 5,
+            )
+        )
+
+    def call(src: str, tgt: str, conf: float, **extra: object) -> None:
+        g.add_relationship(
+            GraphRelationship(
+                id=f"calls:{src}->{tgt}",
+                type=RelType.CALLS,
+                source=f"function:app.py:{src}",
+                target=f"function:app.py:{tgt}",
+                properties={"confidence": conf, **extra},
+            )
+        )
+
+    call("mid", "target", 1.0)
+    call("top", "mid", 1.0)
+    call("fuzzy", "target", 0.5)
+    call("fuzzy_top", "fuzzy", 1.0)
+    call("list_items", "target", 1.0)
+    call("client", "list_items", 0.9, role="rest")
+    return g
+
+
+@pytest.fixture(scope="module")
+def chain_storage(tmp_path_factory: pytest.TempPathFactory) -> LadybugBackend:
+    backend = LadybugBackend()
+    backend.initialize(tmp_path_factory.mktemp("chain") / "kuzu")
+    backend.bulk_load(_chain_graph())
+    yield backend
+    backend.close()
+
+
+def _impact_rows(result: str) -> dict[str, str]:
+    rows = {}
+    for line in result.splitlines():
+        stripped = line.strip()
+        if stripped[:1].isdigit() and ". " in stripped:
+            name = stripped.split(". ", 1)[1].split(" ", 1)[0]
+            rows[name] = stripped
+    return rows
+
+
+def test_impact_shows_path_confidence_and_via_at_every_depth(
+    chain_storage: LadybugBackend,
+) -> None:
+    rows = _impact_rows(handle_impact(chain_storage, "target", depth=3))
+    assert set(rows) == {"mid", "top", "fuzzy", "fuzzy_top", "list_items", "client"}
+    for name, row in rows.items():
+        assert "(confidence: " in row and ", via " in row, f"{name}: {row}"
+    assert "(confidence: 1.00, via call)" in rows["top"]
+    assert "(confidence: 0.50, via call) [heuristic]" in rows["fuzzy"]
+    # fuzzy_top's own hop is exact; only its path inherits the 0.5.
+    assert "(confidence: 0.50, via call)" in rows["fuzzy_top"]
+    assert "[heuristic]" not in rows["fuzzy_top"]
+    assert "(confidence: 0.90, via REST)" in rows["client"]
+
+
+def test_impact_min_confidence_uses_path_product(chain_storage: LadybugBackend) -> None:
+    result = handle_impact(chain_storage, "target", depth=3, min_confidence=0.6)
+    rows = _impact_rows(result)
+    # fuzzy_top's last edge is 1.0 but its path product is 0.5 -> omitted.
+    assert set(rows) == {"mid", "top", "list_items", "client"}
+    assert "Total: 4 symbols" in result
+    assert "Min confidence: 0.60" in result
+
+    none_left = handle_impact(chain_storage, "target", depth=3, min_confidence=0.95)
+    assert "client" not in none_left
+    nothing = handle_impact(chain_storage, "list_items", depth=1, min_confidence=0.95)
+    assert "at or above confidence 0.95" in nothing

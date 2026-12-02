@@ -26,7 +26,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -39,6 +39,11 @@ from synaptiq.core.ingestion.community import process_communities
 from synaptiq.core.ingestion.coupling import (
     collect_coupling_commits,
     process_coupling,
+)
+from synaptiq.core.ingestion.cross_file_links import (
+    collect_link_facts,
+    process_cross_file_links,
+    refresh_cross_file_links,
 )
 from synaptiq.core.ingestion.dead_code import process_dead_code
 from synaptiq.core.ingestion.heritage import process_heritage
@@ -53,6 +58,7 @@ from synaptiq.core.ingestion.incremental import (
 )
 from synaptiq.core.ingestion.incremental_build import build_incremental_delta
 from synaptiq.core.ingestion.manifest import (
+    IndexManifest,
     IndexPending,
     Manifest,
     build_manifest,
@@ -60,10 +66,10 @@ from synaptiq.core.ingestion.manifest import (
 )
 from synaptiq.core.ingestion.parser_phase import process_parsing
 from synaptiq.core.ingestion.processes import process_processes
-from synaptiq.core.ingestion.rest_linking import process_rest_linking
 from synaptiq.core.ingestion.structure import process_structure
 from synaptiq.core.ingestion.types import process_types
 from synaptiq.core.ingestion.walker import FileEntry, walk_repo
+from synaptiq.core.ingestion.workspace import WorkspaceIndex, discover_workspace
 from synaptiq.core.storage.base import GraphDelta, StorageBackend
 
 logger = logging.getLogger(__name__)
@@ -217,8 +223,11 @@ def run_pipeline(
             # touches `graph`, which has no internal locking.
             graph_files = {f.path for f in files}
             git_future = git_log_executor.submit(collect_coupling_commits, repo_path, graph_files)
+            # Reads package.json / tsconfig files: part of the walk's I/O.
+            workspace = discover_workspace(repo_path, graph_files)
 
         graph = KnowledgeGraph()
+        graph.workspace = workspace
 
         with timed_phase("Processing structure"):
             process_structure(files, graph)
@@ -233,7 +242,7 @@ def run_pipeline(
             process_calls(parse_data, graph)
 
         with timed_phase("Linking REST endpoints"):
-            result.rest_links = process_rest_linking(parse_data, graph)
+            result.rest_links = process_cross_file_links(parse_data, graph, repo_path)
 
         with timed_phase("Extracting heritage"):
             process_heritage(parse_data, graph)
@@ -321,11 +330,16 @@ def parse_files(
     Returns the partial in-memory graph.
     """
     graph = KnowledgeGraph()
+    graph.workspace = discover_workspace(repo_path, [entry.path for entry in file_entries])
 
     process_structure(file_entries, graph)
     parse_data = process_parsing(file_entries, graph)
     process_imports(parse_data, graph)
     process_calls(parse_data, graph)
+    # Facts only (the File node is re-added by apply_reindex): the next
+    # incremental apply re-joins the cross-file links (REST, dispatch, tRPC)
+    # from storage.
+    collect_link_facts(parse_data, graph)
     process_heritage(parse_data, graph)
     process_types(parse_data, graph)
 
@@ -490,6 +504,28 @@ def commit_full_index(storage: StorageBackend, graph: KnowledgeGraph, embeddings
         storage.store_embeddings(embeddings)
 
 
+def index_started_at() -> str:
+    """``last_indexed_at`` value for an index whose walk starts now.
+
+    Callers take it (and the git head) BEFORE walking: a commit or edit that
+    lands mid-walk is then newer than both stamps, so drift reports it instead
+    of "0 changed".
+    """
+    return datetime.now(tz=timezone.utc).isoformat()
+
+
+def _index_state(index: IndexManifest | None) -> dict:
+    """meta.json ``index_state``: what the last incremental apply left deferred."""
+    pending = index.pending if index is not None else IndexPending()
+    return {
+        "coupling_stale": pending.coupling_stale,
+        "coupling_head": index.git_head if index is not None else None,
+        "hnsw_dirty": pending.hnsw_dirty,
+        "community_dirty": pending.community_dirty,
+        "process_dirty": pending.process_dirty,
+    }
+
+
 def write_meta(
     data_dir: Path,
     repo_path: Path,
@@ -500,6 +536,8 @@ def write_meta(
     changed_files: int = 0,
     dependents: int = 0,
     symbols_updated: int = 0,
+    index: IndexManifest | None = None,
+    indexed_at: str | None = None,
 ) -> None:
     """Write ``meta.json`` with index stats and the indexing timestamp.
 
@@ -508,6 +546,15 @@ def write_meta(
     status`` can show "last analyze: incremental (3 files) / full". Full builds
     default ``mode="full"``; the incremental path passes its scoped counts.
     ``last_indexed_at`` is unchanged, so the W4.5 freshness trailer is unaffected.
+
+    ``index_state`` mirrors the stored manifest's deferred-phase flags
+    so ``synaptiq status`` (which reads only this file) can name what an
+    incremental apply left stale; the incremental path passes the new manifest's
+    *index*, a full build passes none (everything fresh).
+
+    *indexed_at* is the :func:`index_started_at` stamp the caller took before
+    its walk: a file written after the walk began must look newer
+    than ``last_indexed_at`` to drift. Defaults to now.
     """
     from synaptiq import __version__
     from synaptiq.core.ingestion.manifest import CURRENT_MANIFEST_VERSION
@@ -539,9 +586,34 @@ def write_meta(
             "dependents": dependents,
             "symbols_updated": symbols_updated,
         },
-        "last_indexed_at": datetime.now(tz=timezone.utc).isoformat(),
+        "index_state": _index_state(index),
+        "last_indexed_at": indexed_at or index_started_at(),
     }
-    (data_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(data_dir / "meta.json", json.dumps(meta, indent=2) + "\n")
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Replace *path* with *text* via an fsynced same-directory temp file.
+
+    Concurrent readers see the old or the new file, never a partial one; a
+    failed write leaves the old file and no temp file behind.
+    """
+    import os
+    import tempfile
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 # ===========================================================================
@@ -591,7 +663,9 @@ class IncrementalOutcome:
         return graph
 
 
-def _reparse_changed_files(walk: list[FileEntry], previous: Manifest) -> KnowledgeGraph:
+def _reparse_changed_files(
+    walk: list[FileEntry], previous: Manifest, workspace: WorkspaceIndex
+) -> KnowledgeGraph:
     """Structure+parse (phases 2-3) only the content-changed / added files.
 
     Enough for :func:`build_current_manifest` to give the planner fresh
@@ -602,31 +676,54 @@ def _reparse_changed_files(walk: list[FileEntry], previous: Manifest) -> Knowled
     prev_sha = {path: fm.content_sha for path, fm in previous.files.items()}
     changed = [entry for entry in walk if content_sha(entry.content) != prev_sha.get(entry.path)]
     graph = KnowledgeGraph()
+    graph.workspace = workspace
     process_structure(changed, graph)
     process_parsing(changed, graph)
     return graph
 
 
-def _accumulate_pending(new_manifest: Manifest, previous: Manifest, plan: IncrementalPlan) -> None:
+def _accumulate_pending(
+    new_manifest: Manifest,
+    previous: Manifest,
+    plan: IncrementalPlan,
+    *,
+    git_head_moved: bool = False,
+    shas_head: str | None = None,
+) -> None:
     """Fold this apply into the since-consolidation counters + carry coupling.
 
-    An incremental apply defers every global phase, so all ``*_dirty`` flags go
-    ``True`` and the affected-symbol / changed-file / applies counters accumulate
-    (the consolidation gates read them). ``consolidated_at`` and ``git_head`` carry
-    forward unchanged — no consolidation happened and coupling was not recomputed.
+    An incremental apply defers the HNSW / community / process phases, so their
+    ``*_dirty`` flags go ``True``; ``fts_dirty`` always ends ``False`` because
+    LadybugDB updates its FTS indexes on the apply's writes (measured
+    on 0.18.1), which also clears a flag an older build left set. The
+    affected-symbol / changed-file / applies counters accumulate (the
+    consolidation gates read them). A plan with no file change touches no
+    deferred phase, so it carries the counters and flags forward unchanged.
+    ``consolidated_at`` and ``git_head`` carry forward unchanged — no
+    consolidation happened and coupling was not recomputed, so ``git_head`` keeps
+    naming the HEAD coupling was computed at. ``coupling_stale`` is sticky: set
+    once HEAD has moved past that baseline, cleared only by a full build.
     """
     prev = previous.index.pending
-    new_manifest.index.pending = IndexPending(
-        affected_symbols=prev.affected_symbols + plan.affected_symbol_count,
-        changed_files=prev.changed_files + plan.changed_file_count,
-        applies_since_consolidation=prev.applies_since_consolidation + 1,
-        fts_dirty=True,
-        hnsw_dirty=True,
-        community_dirty=True,
-        process_dirty=True,
-    )
+    coupling_stale = prev.coupling_stale or git_head_moved
+    if plan.changed_file_count == 0:
+        new_manifest.index.pending = replace(prev, coupling_stale=coupling_stale, fts_dirty=False)
+    else:
+        new_manifest.index.pending = IndexPending(
+            affected_symbols=prev.affected_symbols + plan.affected_symbol_count,
+            changed_files=prev.changed_files + plan.changed_file_count,
+            applies_since_consolidation=prev.applies_since_consolidation + 1,
+            fts_dirty=False,
+            hnsw_dirty=True,
+            community_dirty=True,
+            process_dirty=True,
+            coupling_stale=coupling_stale,
+        )
     new_manifest.index.consolidated_at = previous.index.consolidated_at
     new_manifest.index.git_head = previous.index.git_head
+    # The file rows now match the tree the walk saw at *shas_head* (taken before
+    # the walk), so drift diffs from there, not from the coupling baseline.
+    new_manifest.index.shas_head = shas_head or previous.index.shas_head
 
 
 def stamp_full_manifest(
@@ -640,17 +737,18 @@ def stamp_full_manifest(
 
     ``bulk_load`` stamps the manifest as a by-product but cannot see git (it holds
     only the graph), so it leaves ``git_head=None``. W3.2e callers run this right
-    after a full build to populate ``git_head`` — the D8 coupling-gate baseline for
-    the next incremental decision — and to reset the pending/consolidated_at stamp
-    to fresh. Best-effort: a manifest write failure must never fail an otherwise
-    successful index (the manifest is an optimization with a full-rebuild fallback).
+    after a full build to populate ``git_head`` — the HEAD coupling was computed at,
+    the baseline the next incremental apply compares to mark coupling stale — and
+    to reset the pending/consolidated_at stamp to fresh. Best-effort: a manifest
+    write failure must never fail an otherwise successful index (the manifest is
+    an optimization with a full-rebuild fallback).
     """
     try:
         storage.write_manifest(build_manifest(graph, tool_version=tool_version, git_head=git_head))
     except Exception:
         logger.warning(
-            "stamp_full_manifest failed; the git-HEAD consolidation gate will fall "
-            "back to a full rebuild on the next update",
+            "stamp_full_manifest failed; the coupling baseline (git_head) stays "
+            "unset until the next full rebuild",
             exc_info=True,
         )
 
@@ -727,10 +825,12 @@ def run_incremental(
       all here — returning the scoped counts. Embeddings are the caller's (deferred
       per mode), since ``apply_graph_delta`` leaves stored vectors intact.
 
-    *git_head* (current ``git rev-parse HEAD``) drives the D8 coupling gate; *now*
-    (``time.time()``) the staleness gate. Both are the caller's to compute so this
-    stays testable. Phase timings are recorded under incremental-specific names so
-    ``--profile`` stays honest about which path ran.
+    *git_head* (current ``git rev-parse HEAD``) marks coupling stale when it
+    differs from the stored baseline (no longer a consolidation gate);
+    *now* (``time.time()``) enables the staleness gate — ``None`` disables it.
+    Both are the caller's to compute so this stays testable. Phase timings are
+    recorded under incremental-specific names so ``--profile`` stays honest about
+    which path ran.
 
     *apply* controls the final storage mutation: ``True`` (analyze, single-process
     file lock) applies the delta + persists the manifest inline; ``False`` (the
@@ -763,13 +863,15 @@ def run_incremental(
         walk = walk_repo(repo_path, gitignore)
 
     if force_full:
-        return IncrementalOutcome(True, REASON_FORCED_FULL, previous=previous, walk=walk,
-                                  phase_timings=timings)
+        return IncrementalOutcome(
+            True, REASON_FORCED_FULL, previous=previous, walk=walk, phase_timings=timings
+        )
     if previous is None:
         return IncrementalOutcome(True, REASON_NO_MANIFEST, walk=walk, phase_timings=timings)
 
     with timed("Reparsing changed files"):
-        reparse_graph = _reparse_changed_files(walk, previous)
+        workspace = discover_workspace(repo_path, [entry.path for entry in walk])
+        reparse_graph = _reparse_changed_files(walk, previous, workspace)
         current = build_current_manifest(
             walk, reparse_graph, tool_version=tool_version, git_head=git_head
         )
@@ -778,32 +880,43 @@ def run_incremental(
         plan = plan_incremental(previous, current, repair_inbound=repair_inbound)
 
     if plan.full_rebuild_required:
-        return IncrementalOutcome(True, plan.reason, plan=plan, previous=previous, walk=walk,
-                                  phase_timings=timings)
+        return IncrementalOutcome(
+            True, plan.reason, plan=plan, previous=previous, walk=walk, phase_timings=timings
+        )
 
+    # A HEAD move only makes coupling stale; it is no longer a
+    # consolidation gate, so a commit or checkout stays incremental.
+    git_head_moved = (
+        git_head is not None
+        and previous.index.git_head is not None
+        and previous.index.git_head != git_head
+    )
     if check_consolidation:
-        git_head_moved = (
-            git_head is not None
-            and previous.index.git_head is not None
-            and previous.index.git_head != git_head
-        )
-        consolidate, why = should_consolidate(
-            previous, plan, git_head_moved=git_head_moved, now=now
-        )
+        consolidate, why = should_consolidate(previous, plan, now=now)
         if consolidate:
-            return IncrementalOutcome(True, why, plan=plan, previous=previous, walk=walk,
-                                      phase_timings=timings)
+            return IncrementalOutcome(
+                True, why, plan=plan, previous=previous, walk=walk, phase_timings=timings
+            )
 
     with timed("Resolving incremental delta"):
         delta, new_manifest = build_incremental_delta(
-            plan, previous, walk, tool_version=tool_version, git_head=previous.index.git_head
+            plan,
+            previous,
+            walk,
+            tool_version=tool_version,
+            git_head=previous.index.git_head,
+            workspace=workspace,
         )
-        _accumulate_pending(new_manifest, previous, plan)
+        _accumulate_pending(
+            new_manifest, previous, plan, git_head_moved=git_head_moved, shas_head=git_head
+        )
 
     if apply:
         with timed("Applying delta to storage"):
             storage.apply_graph_delta(delta)
             storage.write_manifest(new_manifest)
+        with timed("Refreshing cross-file links"):
+            refresh_cross_file_links(storage, new_manifest, repo_path)
 
     symbols_updated = sum(1 for n in delta.nodes_upsert if n.id.startswith(_SYMBOL_ID_PREFIXES))
     return IncrementalOutcome(

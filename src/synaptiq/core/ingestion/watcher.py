@@ -223,8 +223,12 @@ class _GlobalPhaseScheduler:
                 GLOBAL_PHASE_INTERVAL - quiet_for,
                 MAX_STALENESS_SECONDS - staleness,
             )
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self._wake.wait(), timeout=delay)
+            # asyncio.timeout, not wait_for: on Python 3.11 wait_for swallows a
+            # cancel that lands once the wake has fired, leaving a cancelled
+            # scheduler running.
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(delay):
+                    await self._wake.wait()
 
     async def _maybe_build(self) -> None:
         """Run one rebuild, skipping it if the change set is clean."""
@@ -234,8 +238,7 @@ class _GlobalPhaseScheduler:
         fingerprint = _fingerprint(self._changed)
         if fingerprint == self._committed_fp:
             logger.info(
-                "Skipping global rebuild — repository already matches the "
-                "last committed index"
+                "Skipping global rebuild — repository already matches the last committed index"
             )
             self._mark_committed(built_gen, fingerprint)
             return
@@ -245,9 +248,7 @@ class _GlobalPhaseScheduler:
             # A persistent build failure must not spin a rebuild loop: stop
             # self-retriggering but keep the accumulated changes so the next
             # file event re-arms the build (no update is ever dropped).
-            logger.exception(
-                "Global analysis phase failed; will retry after the next change"
-            )
+            logger.exception("Global analysis phase failed; will retry after the next change")
             self._first_change_at = None
             return
         if committed:
@@ -270,15 +271,14 @@ class _GlobalPhaseScheduler:
             self._first_change_at = asyncio.get_running_loop().time()
 
 
-async def _run_under_write_lock(
-    rwlock: AsyncRWLock | None, fn: object, *args: object
-) -> None:
+async def _run_under_write_lock(rwlock: AsyncRWLock | None, fn: object, *args: object) -> None:
     """Run *fn* in a thread, optionally under an exclusive write lock."""
     if rwlock is not None:
         async with rwlock.writer():
             await asyncio.to_thread(fn, *args)
     else:
         await asyncio.to_thread(fn, *args)
+
 
 def _prepare_entries(
     changed_paths: list[Path],
@@ -370,11 +370,13 @@ async def watch_repo(
     from synaptiq import __version__
     from synaptiq.core.embeddings.lazy_worker import stamp_inline_complete
     from synaptiq.core.ingestion.coupling import current_git_head
+    from synaptiq.core.ingestion.cross_file_links import refresh_cross_file_links
     from synaptiq.core.ingestion.pipeline import (
         apply_reindex,
         build_full_index,
         build_incremental_result,
         commit_full_index,
+        index_started_at,
         load_previous_embeddings,
         parse_files,
         run_incremental,
@@ -407,20 +409,22 @@ async def watch_repo(
         # Snapshot current vectors first (plain read, no lock) so only changed
         # symbols are re-encoded.
         previous_vecs = await asyncio.to_thread(load_previous_embeddings, storage)
+        # Both stamps are taken before the walk.
+        head = await asyncio.to_thread(current_git_head, repo_path)
+        started_at = index_started_at()
         full_graph, embeddings, result = await asyncio.to_thread(
             build_full_index, repo_path, previous_embeddings=previous_vecs
         )
         if _stopped():
             return False
-        head = await asyncio.to_thread(current_git_head, repo_path)
         await _run_under_write_lock(rwlock, commit_full_index, storage, full_graph, embeddings)
-        # Stamp git_head (bulk_load left it None) — the D8 gate's next baseline —
+        # Stamp git_head (bulk_load left it None) — the coupling-staleness baseline —
         # then invalidate the resident manifest so the next build reloads it.
         await asyncio.to_thread(
             stamp_full_manifest, storage, full_graph, tool_version=__version__, git_head=head
         )
         resident_manifest[0] = None
-        write_meta(data_dir, repo_path, result, mode="full", reason=reason)
+        write_meta(data_dir, repo_path, result, mode="full", reason=reason, indexed_at=started_at)
         # 2.0.4 (BUG 2): the watcher's global phase always embeds synchronously
         # (commit_full_index above) — a stale sentinel from an earlier lazy
         # worker run (e.g. an `analyze --embeddings lazy` that deferred before
@@ -434,6 +438,31 @@ async def watch_repo(
         ``apply_graph_delta`` + manifest write, far shorter than a full build."""
         storage.apply_graph_delta(outcome.delta)
         storage.write_manifest(outcome.new_manifest)
+        refresh_cross_file_links(storage, outcome.new_manifest, repo_path)
+
+    def _refresh_links_after_per_file() -> None:
+        """Re-join cross-file links the per-file tier just detach-deleted.
+
+        The global phase may skip (skip-if-clean), so this tier restores them
+        itself, against the resident or stored manifest; static confidences of a
+        just-edited file are reconciled by the next global apply.
+        """
+        manifest = resident_manifest[0]
+        if manifest is None:
+            try:
+                manifest = storage.read_manifest()
+            except Exception:
+                manifest = None
+        if manifest is not None:
+            refresh_cross_file_links(storage, manifest, repo_path)
+
+    def _apply_per_file(entries, graph) -> None:
+        apply_reindex(entries, storage, graph)
+        _refresh_links_after_per_file()
+
+    def _apply_per_file_deletions(deleted) -> None:
+        _apply_deletions(storage, deleted)
+        _refresh_links_after_per_file()
 
     async def _on_build() -> bool:
         """Global phase (D10): try an incremental delta, consolidate when due.
@@ -447,6 +476,7 @@ async def watch_repo(
         computed lock-free (all read-only); only the surgical apply takes the lock.
         """
         head = await asyncio.to_thread(current_git_head, repo_path)
+        started_at = index_started_at()
         outcome = await asyncio.to_thread(
             run_incremental,
             repo_path,
@@ -475,6 +505,8 @@ async def watch_repo(
             changed_files=outcome.changed_files,
             dependents=outcome.dependents,
             symbols_updated=outcome.symbols_updated,
+            index=outcome.new_manifest.index,
+            indexed_at=started_at,
         )
         logger.info(
             "Incremental global apply: %d file(s), %d symbol(s) updated",
@@ -513,7 +545,7 @@ async def watch_repo(
 
                 # Step 2: Handle deletions under write lock.
                 if deleted:
-                    await _run_under_write_lock(rwlock, _apply_deletions, storage, deleted)
+                    await _run_under_write_lock(rwlock, _apply_per_file_deletions, deleted)
 
                 # Step 3: Parse files WITHOUT lock (CPU-intensive, no DB access).
                 if entries:
@@ -524,9 +556,7 @@ async def watch_repo(
                     # (see its docstring); Step 5's notify() below is what
                     # eventually triggers the FTS refresh, via the global
                     # phase's bulk_load.
-                    await _run_under_write_lock(
-                        rwlock, apply_reindex, entries, storage, graph
-                    )
+                    await _run_under_write_lock(rwlock, _apply_per_file, entries, graph)
 
                     files_changed += len(entries)
                     logger.info("Reindexed %d file(s)", len(entries))

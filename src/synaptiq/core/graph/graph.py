@@ -10,8 +10,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterator
+from typing import TYPE_CHECKING
 
 from synaptiq.core.graph.model import GraphNode, GraphRelationship, NodeLabel, RelType
+
+if TYPE_CHECKING:
+    from synaptiq.core.ingestion.workspace import WorkspaceIndex
 
 
 class KnowledgeGraph:
@@ -34,6 +38,11 @@ class KnowledgeGraph:
         self._by_rel_type: dict[RelType, dict[str, GraphRelationship]] = defaultdict(dict)
         self._outgoing: dict[str, dict[str, GraphRelationship]] = defaultdict(dict)
         self._incoming: dict[str, dict[str, GraphRelationship]] = defaultdict(dict)
+
+        # Workspace-package map (package.json names) the import phase resolves
+        # bare JS/TS specifiers through; stamped into the manifest so the
+        # incremental planner can detect a package.json change.
+        self.workspace: WorkspaceIndex | None = None
 
     def iter_nodes(self) -> Iterator[GraphNode]:
         """Yield all nodes without creating an intermediate list."""
@@ -122,6 +131,10 @@ class KnowledgeGraph:
         self._by_rel_type[rel.type][rel.id] = rel
         self._outgoing[rel.source][rel.id] = rel
         self._incoming[rel.target][rel.id] = rel
+
+    def get_relationship(self, rel_id: str) -> GraphRelationship | None:
+        """Return the relationship with *rel_id*, or ``None`` if it does not exist."""
+        return self._relationships.get(rel_id)
 
     def get_nodes_by_label(self, label: NodeLabel) -> list[GraphNode]:
         """Return all nodes whose label matches *label*."""

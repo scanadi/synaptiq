@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from synaptiq.core.graph.model import GraphNode, NodeLabel
-from synaptiq.core.storage.base import SearchResult
+from synaptiq.core.storage.base import SearchResult, TraversalHit
 from synaptiq.mcp.tools import (
     handle_context,
     handle_cypher,
@@ -366,16 +366,17 @@ class TestHandleImpact:
             end_line=50,
         )
         mock_storage.traverse_with_depth.return_value = [
-            (_login, 1),
-            (_register, 2),
+            TraversalHit(_login, 1),
+            TraversalHit(_register, 2, 0.5, "", 0.5),
         ]
-        mock_storage.get_callers_with_confidence.return_value = [(_login, 1.0)]
         result = handle_impact(mock_storage, "validate", depth=2)
         assert "Impact analysis for: validate" in result
         assert "Total: 2 symbols" in result
         assert "login" in result
         assert "register" in result
         assert "Depth: 2" in result
+        assert "(confidence: 1.00, via call)" in result
+        assert "(confidence: 0.50, via call) [heuristic]" in result
 
     def test_symbol_not_found(self, mock_storage):
         """Returns not-found when symbol does not exist."""

@@ -26,14 +26,12 @@ def tmp_repo(tmp_path: Path) -> Path:
     src.mkdir()
 
     (src / "app.py").write_text(
-        "def hello():\n"
-        "    return 'hello'\n",
+        "def hello():\n    return 'hello'\n",
         encoding="utf-8",
     )
 
     (src / "utils.py").write_text(
-        "def helper():\n"
-        "    pass\n",
+        "def helper():\n    pass\n",
         encoding="utf-8",
     )
 
@@ -60,9 +58,7 @@ def _reindex_files_compat(
 
     Combines _prepare_entries + _apply_deletions + reindex_files.
     """
-    entries, deleted = _prepare_entries(
-        changed_paths, repo_path, gitignore_patterns
-    )
+    entries, deleted = _prepare_entries(changed_paths, repo_path, gitignore_patterns)
 
     if deleted:
         _apply_deletions(storage, deleted)
@@ -120,9 +116,7 @@ class TestReadFileEntry:
 class TestReindexFiles:
     """reindex_files() correctly removes old nodes and adds new ones."""
 
-    def test_reindex_updates_content(
-        self, tmp_repo: Path, storage: LadybugBackend
-    ) -> None:
+    def test_reindex_updates_content(self, tmp_repo: Path, storage: LadybugBackend) -> None:
         # Initial full index.
         run_pipeline(tmp_repo, storage)
 
@@ -133,8 +127,7 @@ class TestReindexFiles:
 
         # Modify the file.
         (tmp_repo / "src" / "app.py").write_text(
-            "def hello():\n"
-            "    return 'goodbye'\n",
+            "def hello():\n    return 'goodbye'\n",
             encoding="utf-8",
         )
 
@@ -152,19 +145,13 @@ class TestReindexFiles:
         assert node is not None
         assert "goodbye" in node.content
 
-    def test_reindex_handles_new_symbols(
-        self, tmp_repo: Path, storage: LadybugBackend
-    ) -> None:
+    def test_reindex_handles_new_symbols(self, tmp_repo: Path, storage: LadybugBackend) -> None:
         # Initial full index.
         run_pipeline(tmp_repo, storage)
 
         # Add a new function to the file.
         (tmp_repo / "src" / "app.py").write_text(
-            "def hello():\n"
-            "    return 'hello'\n"
-            "\n"
-            "def world():\n"
-            "    return 'world'\n",
+            "def hello():\n    return 'hello'\n\ndef world():\n    return 'world'\n",
             encoding="utf-8",
         )
 
@@ -180,9 +167,7 @@ class TestReindexFiles:
         assert storage.get_node("function:src/app.py:hello") is not None
         assert storage.get_node("function:src/app.py:world") is not None
 
-    def test_reindex_removes_deleted_symbols(
-        self, tmp_repo: Path, storage: LadybugBackend
-    ) -> None:
+    def test_reindex_removes_deleted_symbols(self, tmp_repo: Path, storage: LadybugBackend) -> None:
         # Initial full index.
         run_pipeline(tmp_repo, storage)
         assert storage.get_node("function:src/app.py:hello") is not None
@@ -213,9 +198,7 @@ class TestReindexFiles:
 class TestWatcherReindexFiles:
     """Watcher helpers filter and process changed paths."""
 
-    def test_reindexes_changed_files(
-        self, tmp_repo: Path, storage: LadybugBackend
-    ) -> None:
+    def test_reindexes_changed_files(self, tmp_repo: Path, storage: LadybugBackend) -> None:
         run_pipeline(tmp_repo, storage)
 
         # Modify a file.
@@ -232,9 +215,7 @@ class TestWatcherReindexFiles:
         assert node is not None
         assert "updated" in node.content
 
-    def test_skips_ignored_files(
-        self, tmp_repo: Path, storage: LadybugBackend
-    ) -> None:
+    def test_skips_ignored_files(self, tmp_repo: Path, storage: LadybugBackend) -> None:
         run_pipeline(tmp_repo, storage)
 
         # Create a file in an ignored directory.
@@ -247,9 +228,7 @@ class TestWatcherReindexFiles:
 
         assert count == 0
 
-    def test_skips_unsupported_files(
-        self, tmp_repo: Path, storage: LadybugBackend
-    ) -> None:
+    def test_skips_unsupported_files(self, tmp_repo: Path, storage: LadybugBackend) -> None:
         run_pipeline(tmp_repo, storage)
 
         readme = tmp_repo / "README.md"
@@ -259,9 +238,7 @@ class TestWatcherReindexFiles:
 
         assert count == 0
 
-    def test_handles_deleted_files(
-        self, tmp_repo: Path, storage: LadybugBackend
-    ) -> None:
+    def test_handles_deleted_files(self, tmp_repo: Path, storage: LadybugBackend) -> None:
         run_pipeline(tmp_repo, storage)
 
         # File exists in storage but is now deleted from disk.
@@ -275,9 +252,7 @@ class TestWatcherReindexFiles:
         # Returns 0 because file no longer exists (was handled as deletion).
         assert count == 0
 
-    def test_handles_multiple_files(
-        self, tmp_repo: Path, storage: LadybugBackend
-    ) -> None:
+    def test_handles_multiple_files(self, tmp_repo: Path, storage: LadybugBackend) -> None:
         run_pipeline(tmp_repo, storage)
 
         # Modify both files.
@@ -549,6 +524,31 @@ class TestGlobalPhaseScheduler:
         finally:
             await _cancel(churn_task)
             await _cancel(task)
+
+    @pytest.mark.parametrize("ticks", range(6))
+    async def test_cancel_with_pending_wake_stops_scheduler(self, ticks: int) -> None:
+        """A cancel landing just after a notify() must stop the scheduler.
+
+        On Python 3.11 ``asyncio.wait_for`` swallows a cancel that arrives once
+        its inner wait has finished, so the scheduler kept running and later
+        parked on its idle wait forever — the full-suite hang.
+        """
+
+        async def on_build() -> bool:
+            return True
+
+        coord = watcher.RebuildCoordinator()
+        sched = watcher._GlobalPhaseScheduler(coord, on_build, stopped=lambda: False)
+        task = asyncio.create_task(sched.run())
+        sched.notify({"src/a.py": "h1"})
+        for _ in range(5):
+            await asyncio.sleep(0)  # let the scheduler enter its quiescence wait
+        sched.notify({"src/b.py": "h2"})
+        for _ in range(ticks):
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1.0)
 
 
 # ---------------------------------------------------------------------------

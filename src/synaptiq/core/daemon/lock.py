@@ -125,6 +125,26 @@ class LockManager:
         self._fd = fd
         return info
 
+    def is_held(self) -> bool:
+        """``True`` when another process holds the flock right now.
+
+        A non-blocking probe that never writes the lock file, so a concurrent
+        acquirer never reads this process's PID as a holder.
+        """
+        try:
+            fd = os.open(str(self._lock_path), os.O_RDWR)
+        except OSError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        finally:
+            os.close(fd)
+
     def read_existing(self) -> LockInfo | None:
         """Read the lock file written by another process.
 
@@ -147,31 +167,69 @@ class LockManager:
             return None
 
     def release(self) -> None:
-        """Release the flock, close the fd, and remove lock/socket files."""
-        if self._fd is not None:
-            try:
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            try:
-                os.close(self._fd)
-            except OSError:
-                pass
-            self._fd = None
+        """Release the flock and remove this holder's socket.
 
-        self._remove_files()
+        The lock file is emptied while the flock is still held, never unlinked: a
+        process that opened it before the release must contend on
+        the same inode as every newcomer, or two processes could each lock a
+        different file. A manager that does not hold the lock touches nothing.
+        """
+        if self._fd is None:
+            return
+        try:
+            os.ftruncate(self._fd, 0)
+        except OSError:
+            pass
+        try:
+            fcntl.flock(self._fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(self._fd)
+        except OSError:
+            pass
+        self._fd = None
+        self._remove_socket()
 
-    def force_cleanup(self) -> None:
-        """Remove stale lock and socket files without holding the lock."""
-        self._remove_files()
+    def force_cleanup(self) -> bool:
+        """Remove a dead holder's leftover socket; never the lock file.
+
+        Acts only when the flock can be taken (no live holder) and the recorded
+        PID is dead or unreadable. Returns ``True`` when it cleaned up. A live
+        holder's empty-file window (between ``ftruncate`` and ``write`` in
+        :meth:`try_acquire`) reads as no holder, so the flock is the authority.
+        """
+        try:
+            fd = os.open(str(self._lock_path), os.O_RDWR)
+        except FileNotFoundError:
+            fd = None
+        except OSError:
+            return False
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(fd)
+                return False
+        try:
+            existing = self.read_existing()
+            if existing is not None and not existing.is_stale():
+                return False
+            self._remove_socket()
+            return True
+        finally:
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _remove_files(self) -> None:
-        for p in (self._lock_path, self._socket_path):
-            try:
-                p.unlink()
-            except FileNotFoundError:
-                pass
+    def _remove_socket(self) -> None:
+        try:
+            self._socket_path.unlink()
+        except FileNotFoundError:
+            pass

@@ -49,7 +49,10 @@ class AsyncRWLock:
         Raises ``asyncio.TimeoutError`` if the lock cannot be acquired
         within *timeout* seconds.
         """
-        await asyncio.wait_for(self._acquire_read(), timeout=timeout)
+        # asyncio.timeout, not wait_for: on Python 3.11 wait_for swallows a
+        # cancel that lands as the lock is granted.
+        async with asyncio.timeout(timeout):
+            await self._acquire_read()
         try:
             yield
         finally:
@@ -62,7 +65,10 @@ class AsyncRWLock:
         Raises ``asyncio.TimeoutError`` if the lock cannot be acquired
         within *timeout* seconds.
         """
-        await asyncio.wait_for(self._acquire_write(), timeout=timeout)
+        # asyncio.timeout, not wait_for: on Python 3.11 wait_for swallows a
+        # cancel that lands as the lock is granted.
+        async with asyncio.timeout(timeout):
+            await self._acquire_write()
         try:
             yield
         finally:

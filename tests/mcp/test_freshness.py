@@ -21,6 +21,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from synaptiq.core import drift as drift_module
 from synaptiq.core.daemon.socket_client import SocketClient
 from synaptiq.core.daemon.socket_server import SocketServer
 from synaptiq.mcp import freshness as freshness_module
@@ -51,8 +52,10 @@ def _write_state(data_dir: Path, **state: object) -> None:
 def _clear_cache():
     """The TTL cache is process-global; keep tests hermetic regardless."""
     freshness_module._cache.clear()
+    drift_module._cache.clear()
     yield
     freshness_module._cache.clear()
+    drift_module._cache.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -400,6 +403,59 @@ class TestDispatchToolIntegration:
 
         assert "--- tokens:" not in stripped
         assert "[index: 4m old]" in stripped
+
+
+class TestDriftFragment:
+    """Source drift since the index rides the trailer."""
+
+    @staticmethod
+    def _indexed_repo(tmp_path: Path) -> Path:
+        from synaptiq.core.ingestion.manifest import (
+            FileManifest,
+            IndexManifest,
+            Manifest,
+            content_sha,
+        )
+
+        (tmp_path / "a.py").write_text("def alpha():\n    return 1\n", encoding="utf-8")
+        data_dir = tmp_path / ".synaptiq"
+        drift_module.write_file_shas(
+            data_dir,
+            Manifest(
+                index=IndexManifest(),
+                files={"a.py": FileManifest(path="a.py", content_sha=content_sha("old"))},
+            ),
+        )
+        _write_meta(data_dir, last_indexed_at=_iso(4 * 60))
+        return data_dir
+
+    def test_trailer_reports_drift(self, tmp_path):
+        data_dir = self._indexed_repo(tmp_path)
+        assert freshness_trailer(data_dir) == (
+            "[index: 4m old · 1 changed, 0 new source files since index]"
+        )
+
+    def test_drift_text_absent_when_freshness_disabled(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        self._indexed_repo(tmp_path)
+        monkeypatch.setenv("SYNAPTIQ_MCP_FRESHNESS", "0")
+        with patch("synaptiq.mcp.server.handle_dead_code", return_value="No dead code detected."):
+            result = dispatch_tool("synaptiq_dead_code", {}, MagicMock())
+        assert "since index" not in result
+        assert "[index:" not in result
+
+    def test_drift_error_keeps_trailer_and_answer(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        self._indexed_repo(tmp_path)
+
+        def _boom(*_a, **_k):
+            raise RuntimeError("drift failed")
+
+        monkeypatch.setattr(drift_module, "compute_drift", _boom)
+        with patch("synaptiq.mcp.server.handle_dead_code", return_value="No dead code detected."):
+            result = dispatch_tool("synaptiq_dead_code", {}, MagicMock())
+        assert "No dead code detected." in result
+        assert "[index: 4m old]" in result
 
 
 # ---------------------------------------------------------------------------

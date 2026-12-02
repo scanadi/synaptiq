@@ -43,17 +43,24 @@ class FileSymbolIndex:
     maximum span bounds the leftward scan during containment lookups.
     """
 
-    __slots__ = ("_entries", "_start_lines", "_max_spans")
+    __slots__ = ("_entries", "_start_lines", "_max_spans", "_cols")
 
     def __init__(
         self,
         entries: dict[str, list[tuple[int, int, int, str]]],
         start_lines: dict[str, list[int]],
         max_spans: dict[str, int],
+        cols: dict[str, tuple[int, int]] | None = None,
     ) -> None:
         self._entries = entries
         self._start_lines = start_lines
         self._max_spans = max_spans
+        # node_id -> (start_col, end_col) for symbols that begin or end
+        # mid-line (``properties["cols"]``, e.g. object-literal members).
+        self._cols = cols or {}
+
+    def get_cols(self, node_id: str) -> tuple[int, int] | None:
+        return self._cols.get(node_id)
 
     def get_entries(self, file_path: str) -> list[tuple[int, int, int, str]] | None:
         return self._entries.get(file_path)
@@ -82,6 +89,7 @@ def build_file_symbol_index(
         A :class:`FileSymbolIndex` with entries and pre-computed start lines.
     """
     entries: dict[str, list[tuple[int, int, int, str]]] = defaultdict(list)
+    cols: dict[str, tuple[int, int]] = {}
 
     for label in labels:
         for node in graph.get_nodes_by_label(label):
@@ -90,6 +98,9 @@ def build_file_symbol_index(
                 entries[node.file_path].append(
                     (node.start_line, node.end_line, span, node.id)
                 )
+                node_cols = node.properties.get("cols")
+                if isinstance(node_cols, (list, tuple)) and len(node_cols) == 2:
+                    cols[node.id] = (int(node_cols[0]), int(node_cols[1]))
 
     for file_entries in entries.values():
         file_entries.sort(key=lambda t: t[0])
@@ -102,12 +113,13 @@ def build_file_symbol_index(
         fp: max(e[2] for e in file_entries) for fp, file_entries in entries.items()
     }
 
-    return FileSymbolIndex(entries, start_lines, max_spans)
+    return FileSymbolIndex(entries, start_lines, max_spans, cols)
 
 def find_containing_symbol(
     line: int,
     file_path: str,
     file_symbol_index: FileSymbolIndex,
+    column: int = -1,
 ) -> str | None:
     """Find the most specific symbol whose line range contains *line*.
 
@@ -118,6 +130,9 @@ def find_containing_symbol(
         line: The source line number to look up.
         file_path: Path to the file containing the line.
         file_symbol_index: Pre-built index from :func:`build_file_symbol_index`.
+        column: 0-based column of the lookup point, or -1 for line-only. With a
+            column, a symbol that starts or ends mid-line (``properties["cols"]``)
+            does not contain points before its start or after its end.
 
     Returns:
         The node ID of the most specific (smallest span) containing symbol,
@@ -153,6 +168,11 @@ def find_containing_symbol(
         if start < min_start:
             break
         if start <= line <= end:
+            cols = file_symbol_index.get_cols(nid) if column >= 0 else None
+            if cols is not None and (
+                (line == start and column < cols[0]) or (line == end and column >= cols[1])
+            ):
+                continue  # same line, but outside the symbol: try the enclosing one
             return nid
 
     return None

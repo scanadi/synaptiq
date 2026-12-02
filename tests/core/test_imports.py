@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import time
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -23,7 +24,10 @@ from synaptiq.core.ingestion.imports import (
     resolve_import_path,
 )
 from synaptiq.core.ingestion.parser_phase import FileParseData
+from synaptiq.core.ingestion.workspace import discover_workspace
 from synaptiq.core.parsers.base import ImportInfo, ParseResult
+
+_WS_FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "ts_workspace"
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -240,6 +244,264 @@ class TestResolveTsExternal:
         imp = ImportInfo(module="@types/node", names=[], is_relative=False)
         result = resolve_import_path("lib/index.ts", imp, file_index)
         assert result is None
+
+        # A workspace map does not turn an unknown bare specifier into an edge.
+        ws_index, workspace = _ws_index_and_map()
+        for module in ("@types/node", "express", "@acme/unknown", "@acme/db/styles"):
+            imp = ImportInfo(module=module, names=[], is_relative=False)
+            assert (
+                resolve_import_path(
+                    "apps/scheduler/src/job.ts", imp, ws_index, workspace=workspace
+                )
+                is None
+            ), module
+
+
+def _ws_index_and_map():
+    """File index + workspace map of the checked-in ``ts_workspace`` fixture."""
+    paths = sorted(
+        str(p.relative_to(_WS_FIXTURE))
+        for p in _WS_FIXTURE.rglob("*")
+        if p.is_file() and p.suffix == ".ts"
+    )
+    file_index = {path: generate_id(NodeLabel.FILE, path) for path in paths}
+    return file_index, discover_workspace(_WS_FIXTURE, paths)
+
+
+def _ws_resolve(module: str) -> str | None:
+    file_index, workspace = _ws_index_and_map()
+    imp = ImportInfo(module=module, names=["x"], is_relative=False)
+    return resolve_import_path(
+        "apps/scheduler/src/job.ts", imp, file_index, workspace=workspace
+    )
+
+
+def test_workspace_exports_map_resolves_to_source() -> None:
+    # exports targets are dist/ (not indexed) -> mapped back to src/index.ts.
+    assert _ws_resolve("@acme/auth") == generate_id(
+        NodeLabel.FILE, "packages/auth/src/index.ts"
+    )
+    # `types` condition points at source -> used as-is.
+    assert _ws_resolve("@acme/db") == generate_id(NodeLabel.FILE, "packages/db/index.ts")
+    # No exports: `main` names the source entry.
+    assert _ws_resolve("@acme/billing") == generate_id(
+        NodeLabel.FILE, "packages/billing/src/index.ts"
+    )
+    # Renamed sub-path under lib/; unknown bare specifier stays unresolved.
+    assert _ws_resolve("@acme/db/discounts") == generate_id(
+        NodeLabel.FILE, "packages/db/lib/workspace-discounts-shared.ts"
+    )
+    assert _ws_resolve("express") is None
+
+
+def test_workspace_subpath_export_resolves() -> None:
+    # String sub-path target under dist/ -> src/stripe.ts.
+    assert _ws_resolve("@acme/auth/stripe") == generate_id(
+        NodeLabel.FILE, "packages/auth/src/stripe.ts"
+    )
+    # Sub-path renamed to a file under lib/ via the `types` condition.
+    assert _ws_resolve("@acme/db/discounts") == generate_id(
+        NodeLabel.FILE, "packages/db/lib/workspace-discounts-shared.ts"
+    )
+
+
+_TSC_FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "ts_tsconfig_paths"
+
+
+def _tsc_resolve(importing_file: str, module: str) -> str | None:
+    paths = sorted(
+        str(p.relative_to(_TSC_FIXTURE)) for p in _TSC_FIXTURE.rglob("*.ts") if p.is_file()
+    )
+    file_index = {path: generate_id(NodeLabel.FILE, path) for path in paths}
+    workspace = discover_workspace(_TSC_FIXTURE, paths)
+    imp = ImportInfo(module=module, names=["x"], is_relative=False)
+    return resolve_import_path(importing_file, imp, file_index, workspace=workspace)
+
+
+def test_tsconfig_paths_resolve_per_nearest_config() -> None:
+    home = "apps/web/routes/home.ts"
+    # `@app/*` -> `./*` relative to apps/web/tsconfig.json (JSONC, no baseUrl).
+    assert _tsc_resolve(home, "@app/lib/format") == generate_id(
+        NodeLabel.FILE, "apps/web/lib/format.ts"
+    )
+    # Exact key to a package directory -> that package's entry.
+    assert _tsc_resolve(home, "@acme/contracts") == generate_id(
+        NodeLabel.FILE, "packages/contracts/index.ts"
+    )
+    assert _tsc_resolve(home, "@acme/contracts/index") == generate_id(
+        NodeLabel.FILE, "packages/contracts/index.ts"
+    )
+    # packages/shared's own tsconfig shadows the workspace package.
+    assert _tsc_resolve("packages/shared/use.ts", "@acme/contracts") == generate_id(
+        NodeLabel.FILE, "packages/shared/types/contracts.ts"
+    )
+    # A file under the root tsconfig (no paths) still gets the package map.
+    assert _tsc_resolve("packages/contracts/index.ts", "@acme/contracts") == generate_id(
+        NodeLabel.FILE, "packages/contracts/index.ts"
+    )
+
+
+def test_tsconfig_paths_unmatched_stays_unresolved() -> None:
+    home = "apps/web/routes/home.ts"
+    assert _tsc_resolve(home, "@missing/ghost") is None
+    assert _tsc_resolve(home, "@app/lib/nope") is None
+    # A target that climbs out of the repo is never followed.
+    assert _tsc_resolve(home, "@app/../../../outside") is None
+    # `@app/*` is scoped to apps/web: elsewhere it is just a bare specifier.
+    assert _tsc_resolve("packages/shared/use.ts", "@app/lib/format") is None
+
+
+def _tree_resolver(root: Path, files: dict[str, str]):
+    for rel, content in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(content)
+    paths = sorted(str(p.relative_to(root)) for p in root.rglob("*.ts"))
+    file_index = {path: generate_id(NodeLabel.FILE, path) for path in paths}
+    workspace = discover_workspace(root, paths)
+
+    def resolve(importing_file: str, module: str) -> str | None:
+        imp = ImportInfo(module=module, names=["x"], is_relative=False)
+        return resolve_import_path(importing_file, imp, file_index, workspace=workspace)
+
+    return resolve, workspace
+
+
+def test_tsconfig_extends_inherits_paths(tmp_path: Path) -> None:
+    resolve, _ = _tree_resolver(
+        tmp_path,
+        {
+            "config/tsconfig.base.json": '{"compilerOptions": {"paths": {"@lib/*": ["../lib/*"]}}}',
+            "packages/tsc/package.json": '{"name": "@x/tsconfig"}',
+            "packages/tsc/strict.json": '{"extends": "../../config/tsconfig.base"}',
+            "app/tsconfig.json": '{"extends": ["./none.json", "../config/tsconfig.base.json"]}',
+            "svc/tsconfig.json": '{"extends": "@x/tsconfig/strict.json"}',
+            "lib/fmt.ts": "export function fmt() {}\n",
+            "app/use.ts": "",
+            "svc/use.ts": "",
+            "packages/tsc/x.ts": "",
+        },
+    )
+    fmt = generate_id(NodeLabel.FILE, "lib/fmt.ts")
+    # Relative extends (missing first list entry skipped); paths stay relative
+    # to the base config's dir.
+    assert resolve("app/use.ts", "@lib/fmt") == fmt
+    # Bare extends naming an in-repo package, itself extending the base.
+    assert resolve("svc/use.ts", "@lib/fmt") == fmt
+
+
+def test_tsconfig_extends_cycle_and_depth_terminate(tmp_path: Path) -> None:
+    from synaptiq.core.ingestion import workspace as ws
+
+    files = {
+        "a/tsconfig.json": '{"extends": "../b/tsconfig.json"}',
+        "b/tsconfig.json": '{"extends": "../a/tsconfig.json", '
+        '"compilerOptions": {"paths": {"@b/*": ["./*"]}}}',
+        "a/x.ts": "",
+        "b/y.ts": "",
+        "c/tsconfig.json": '{"extends": "../../outside.json"}',
+        "c/z.ts": "",
+    }
+    depth = ws.MAX_EXTENDS_DEPTH + 2
+    for i in range(depth):
+        files[f"d/c{i}.json"] = '{"extends": "./c%d.json"}' % (i + 1)
+    files[f"d/c{depth}.json"] = '{"compilerOptions": {"paths": {"@deep/*": ["./*"]}}}'
+    files["d/tsconfig.json"] = '{"extends": "./c0.json"}'
+    files["d/w.ts"] = ""
+    files["e/base.json"] = '{"compilerOptions": {"paths": {"@e/*": ["./*"]}}, "pad": "%s"}' % (
+        "x" * ws.MAX_CONFIG_BYTES
+    )
+    files["e/tsconfig.json"] = '{"extends": "./base.json"}'
+    files["e/v.ts"] = ""
+    resolve, workspace = _tree_resolver(tmp_path, files)
+
+    assert resolve("a/x.ts", "@b/y") == generate_id(NodeLabel.FILE, "b/y.ts")
+    assert resolve("d/w.ts", "@deep/w") is None  # chain over the cap stops
+    assert resolve("e/v.ts", "@e/v") is None  # oversized base skipped
+    assert "@deep/*" not in workspace.alias_patterns
+    assert resolve("c/z.ts", "@c/z") is None
+
+
+def test_tsconfig_base_url_only_resolution(tmp_path: Path) -> None:
+    resolve, workspace = _tree_resolver(
+        tmp_path,
+        {
+            "svc/tsconfig.json": '{"compilerOptions": {"baseUrl": "./src"}}',
+            "svc/src/core/log.ts": "export function log() {}\n",
+            "svc/src/use.ts": "",
+        },
+    )
+    assert resolve("svc/src/use.ts", "core/log") == generate_id(
+        NodeLabel.FILE, "svc/src/core/log.ts"
+    )
+    assert resolve("svc/src/use.ts", "core/nope") is None
+    assert resolve("svc/src/use.ts", "../../../etc/passwd") is None
+    assert workspace.base_urls == ["svc/src"]
+
+
+def test_tsconfig_extends_base_edit_changes_fingerprint(tmp_path: Path) -> None:
+    files = {
+        "tsconfig.base.json": '{"compilerOptions": {"paths": {"@a/*": ["./a/*"]}}}',
+        "app/tsconfig.json": '{"extends": "../tsconfig.base.json"}',
+        "app/x.ts": "",
+    }
+    _, before = _tree_resolver(tmp_path, files)
+    (tmp_path / "tsconfig.base.json").write_text(
+        '{"compilerOptions": {"paths": {"@a/*": ["./b/*"]}}}'
+    )
+    after = discover_workspace(tmp_path, ["app/x.ts"])
+    assert before.fingerprint and before.fingerprint != after.fingerprint
+
+
+def test_strip_jsonc_keeps_strings() -> None:
+    from synaptiq.core.ingestion.workspace import strip_jsonc
+
+    text = '{"a": "http://x/*y*/", // c\n "b": [1,],\n /* d */ "c": "\\"//\\"",}'
+    assert strip_jsonc(text).replace(" ", "").replace("\n", "") == (
+        '{"a":"http://x/*y*/","b":[1],"c":"\\"//\\""}'
+    )
+    # Trailing comma followed by a comment before the closing brace.
+    assert json.loads(strip_jsonc('{"a": 1, // c\n /* d */ }')) == {"a": 1}
+
+
+def test_strip_jsonc_is_linear_on_adversarial_input() -> None:
+    from synaptiq.core.ingestion.workspace import strip_jsonc
+
+    text = "{" + "," * 100_000 + "/*" + "," * 100_000
+    start = time.perf_counter()
+    strip_jsonc(text)
+    strip_jsonc('{"a": "' + "\\," * 100_000)
+    assert time.perf_counter() - start < 1.0
+
+
+def test_oversized_config_files_are_skipped(tmp_path: Path) -> None:
+    from synaptiq.core.ingestion import workspace as ws
+
+    (tmp_path / "package.json").write_text(
+        '{"name": "@big/pkg", "main": "index.ts", "pad": "' + "x" * ws.MAX_CONFIG_BYTES + '"}'
+    )
+    (tmp_path / "tsconfig.json").write_text(
+        '{"compilerOptions": {"paths": {"@a/*": ["./*"]}}, "pad": "'
+        + "x" * ws.MAX_CONFIG_BYTES
+        + '"}'
+    )
+    index = ws.discover_workspace(tmp_path, ["index.ts"])
+    assert not index
+    assert index.package_dirs == {}
+    assert index.alias_patterns == []
+
+
+def test_workspace_discovery_reads_only_named_package_jsons() -> None:
+    _, workspace = _ws_index_and_map()
+    assert workspace.package_dirs == {
+        "": "ts-workspace-root",
+        "apps/scheduler": "@acme/scheduler",
+        "apps/web": "@acme/web",
+        "packages/auth": "@acme/auth",
+        "packages/billing": "@acme/billing",
+        "packages/db": "@acme/db",
+        "packages/store": "@acme/store",
+    }
+    assert workspace.fingerprint
 
 
 # ---------------------------------------------------------------------------
@@ -673,6 +935,46 @@ class TestProcessImportsNoDuplicates:
 
         imports_rels = graph.get_relationships_by_type(RelType.IMPORTS)
         assert len(imports_rels) == 1
+
+    def test_repeated_statements_merge_names(self, graph: KnowledgeGraph) -> None:
+        parse_data = [
+            FileParseData(
+                file_path="src/auth/validate.py",
+                language="python",
+                parse_result=ParseResult(
+                    imports=[
+                        ImportInfo(module=".utils", names=["helper", "x"], is_relative=True),
+                        ImportInfo(module=".utils", names=["other_func", "x"], is_relative=True),
+                    ],
+                ),
+            ),
+        ]
+
+        process_imports(parse_data, graph)
+
+        (rel,) = graph.get_relationships_by_type(RelType.IMPORTS)
+        assert rel.properties["symbols"] == "helper,x,other_func"
+
+
+@pytest.mark.parametrize("wildcard_first", [True, False])
+def test_wildcard_statement_keeps_pair_wildcard(
+    graph: KnowledgeGraph, wildcard_first: bool
+) -> None:
+    named = ImportInfo(module=".utils", names=["helper"], is_relative=True)
+    wildcard = ImportInfo(module=".utils", names=[], is_relative=True)
+    imports = [wildcard, named] if wildcard_first else [named, wildcard]
+    parse_data = [
+        FileParseData(
+            file_path="src/auth/validate.py",
+            language="python",
+            parse_result=ParseResult(imports=imports),
+        ),
+    ]
+
+    process_imports(parse_data, graph)
+
+    (rel,) = graph.get_relationships_by_type(RelType.IMPORTS)
+    assert rel.properties["symbols"] == ""
 
 
 # ---------------------------------------------------------------------------

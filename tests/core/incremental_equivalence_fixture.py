@@ -215,10 +215,9 @@ _GO_USER = (
     "func NewUser() *User {\n\treturn &User{}\n}\n\n"
     "func (u *User) Display() string {\n\treturn u.Name\n}\n"
 )
-# No cross-file REST client here: a client → an *unchanged* endpoint in another
-# file is deferred by design (D7), and load_graph drops the ``rest_link`` marker
-# that would let the comparator exclude it — so the harness keeps REST self-
-# contained (py/rest_self.py) and Go stays a cross-package CALLS + embedding case.
+# No cross-file REST client here: cross-file links are proved by
+# test_dispatch_linking.py (which replaced the D7 deferral), so REST stays
+# self-contained (py/rest_self.py) and Go stays a cross-package CALLS + embedding case.
 _GO_MAIN = (
     "package main\n\n"
     'import "example.com/proj/go/models"\n\n'

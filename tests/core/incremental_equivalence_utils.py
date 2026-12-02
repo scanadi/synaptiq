@@ -18,16 +18,11 @@ it converges only at a consolidation): ``COMMUNITY`` / ``PROCESS`` nodes and
 their edges, ``is_dead`` / ``is_entry_point`` flags, ``CALLS`` at confidence
 ``<= 0.5`` (global-fuzzy) and ``0.3`` (weak-ref), and ``COUPLED_WITH``.
 
-One fringe edge the *graph* comparator cannot see and so does not try to: a
-**cross-file REST-link CALLS** (``rest_link=True``, confidence up to ``1.0``,
-re-linked over the re-parsed set only → deferred for an unchanged counterpart,
-D7). ``LadybugBackend.load_graph`` reconstructs a fixed relationship-property
-schema (``confidence`` / coupling / process fields) and drops ``rest_link``, so a
-persisted graph cannot be told apart from an import-resolved call. The harness
-therefore keeps its REST pair *self-contained in one file* (always re-linked
-together, never deferred), so no cross-file REST link ever enters the strict set;
-the deferral itself is a documented convenience-edge fringe reconciled at
-consolidation, out of scope for this strict-core comparator.
+Cross-file link CALLS (REST, dispatch) are no longer deferred:
+``refresh_cross_file_links`` re-joins them after every incremental apply, and
+``tests/core/test_dispatch_linking.py`` compares their stored ``role`` and
+``confidence`` against a full build directly. This comparator still keys CALLS
+on ``(source, target)`` only, and the harness keeps its REST pair in one file.
 
 The comparator's provenance twin — the per-file manifest strict-provenance
 diff — lives here too, since the harness asserts *both* the graph and the

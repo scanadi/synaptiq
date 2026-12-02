@@ -3,7 +3,7 @@
 The CLI ``analyze`` command commits the graph first (``bulk_load`` with
 embeddings skipped) so the index is queryable in seconds, then spawns this
 worker as a *detached* process to encode vectors behind the user's back.
-Production data (prod-monorepo: pipeline+storage 11s, ONNX encode 620s) shows the
+Production data (a large monorepo: pipeline+storage 11s, ONNX encode 620s) shows the
 encode is 98% of a cold index — moving it off the critical path is the whole
 point of W4.1.
 
@@ -48,8 +48,10 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -310,7 +312,7 @@ def _load_graph_and_previous(db_path: Path):
     try:
         graph = storage.load_graph()
         previous = load_previous_embeddings(storage)
-        return graph, previous
+        return graph, previous, _index_fingerprint(storage)
     except Exception:
         logger.info("Embed worker: failed to load graph; aborting", exc_info=True)
         return None
@@ -318,7 +320,18 @@ def _load_graph_and_previous(db_path: Path):
         storage.close()
 
 
-def _store_with_retry(db_path: Path, embeddings: list) -> bool:
+def _index_fingerprint(storage) -> str | None:
+    """The stored manifest's ``full_fingerprint`` — changes with any indexed file."""
+    try:
+        manifest = storage.read_manifest()
+    except Exception:
+        return None
+    return manifest.index.full_fingerprint if manifest is not None else None
+
+
+def _store_with_retry(
+    db_path: Path, embeddings: list, *, is_current: Callable[[Any], bool] | None = None
+) -> bool | None:
     """Open the DB read-write and store *embeddings*, retrying on lock.
 
     A live ``serve``/``watch`` daemon (or a racing ``analyze``) may hold the
@@ -326,6 +339,11 @@ def _store_with_retry(db_path: Path, embeddings: list) -> bool:
     then give up so the caller can mark the run ``deferred`` (the next
     ``analyze``/daemon rebuild encodes).  Uses a plain backend — never
     ``open_with_recovery`` — so a lock error can never trigger a wipe.
+
+    *is_current* is checked on every successful open, under the write handle:
+    a refresh may have committed a newer graph while this waited.
+    When it returns ``False`` nothing is stored and the result is ``None``, so
+    the caller re-partitions against the newer graph.
     """
     from synaptiq.core.storage.ladybug_backend import LadybugBackend, is_lock_error
 
@@ -345,6 +363,9 @@ def _store_with_retry(db_path: Path, embeddings: list) -> bool:
             logger.warning("Embed worker: could not open index to store vectors", exc_info=True)
             return False
         try:
+            if is_current is not None and not is_current(storage):
+                logger.info("Embed worker: index changed while waiting to store; re-encoding")
+                return None
             storage.store_embeddings(embeddings)
             return True
         except Exception:
@@ -370,28 +391,40 @@ def run_lazy_embedding_worker(repo_path: Path) -> int:
         logger.info("Embed worker: no .synaptiq at %s; nothing to do", repo_path)
         return 0
 
-    lock_fd = _acquire_single_instance(data_dir)
-    if lock_fd is None:
-        logger.info("Embed worker: another worker holds the lock; exiting")
-        return 0
+    # A refresh that commits just before we release the worker lock spawns a
+    # worker that finds the lock held and exits. So after releasing,
+    # re-check the anchor and run again (bounded) when the index moved on.
+    for _round in range(_MAX_GENERATIONS):
+        lock_fd = _acquire_single_instance(data_dir)
+        if lock_fd is None:
+            logger.info("Embed worker: another worker holds the lock; exiting")
+            return 0
 
-    started_at = _now_iso()
-    try:
-        _encode_and_store(data_dir, db_path, started_at)
-    except Exception as exc:  # never let a crash escape as a nonzero worker exit
-        logger.warning("Embed worker: unexpected failure", exc_info=True)
-        write_state(data_dir, "failed", started_at=started_at, error=str(exc))
-    finally:
+        started_at = _now_iso()
+        stored_anchor = None
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        os.close(lock_fd)
+            stored_anchor = _encode_and_store(data_dir, db_path, started_at)
+        except Exception as exc:  # never let a crash escape as a nonzero worker exit
+            logger.warning("Embed worker: unexpected failure", exc_info=True)
+            write_state(data_dir, "failed", started_at=started_at, error=str(exc))
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lock_fd)
+        if stored_anchor is None or _read_meta_timestamp(data_dir) == stored_anchor:
+            return 0
+        logger.info("Embed worker: index changed after the store; encoding again")
     return 0
 
 
-def _encode_and_store(data_dir: Path, db_path: Path, started_at: str) -> None:
-    """The staleness-guarded encode → store loop (holds the single-instance lock)."""
+def _encode_and_store(data_dir: Path, db_path: Path, started_at: str) -> str | None:
+    """The staleness-guarded encode → store loop (holds the single-instance lock).
+
+    Returns the meta anchor the stored vectors belong to, or ``None`` when
+    nothing was stored (deferred / aborted).
+    """
     from synaptiq.core.embeddings.embedder import (
         embed_graph,
         embeddable_node_count,
@@ -421,12 +454,18 @@ def _encode_and_store(data_dir: Path, db_path: Path, started_at: str) -> None:
                 detail="index unavailable for read; a later rebuild will encode",
             )
             return
-        graph, previous = loaded
+        graph, previous, fingerprint = loaded
+
+        def _still_current(storage, anchor=anchor, fingerprint=fingerprint) -> bool:
+            return (
+                _read_meta_timestamp(data_dir) == anchor
+                and _index_fingerprint(storage) == fingerprint
+            )
 
         if embeddable_node_count(graph) == 0:
             _update_meta_embeddings(data_dir, 0, expect_anchor=anchor)
             write_state(data_dir, "complete", done=0, total=0, started_at=started_at)
-            return
+            return anchor
 
         # Only the PENDING delta is actually encoded — embed_graph reuses every
         # unchanged vector and runs the model on just the new/changed symbols. So
@@ -444,19 +483,22 @@ def _encode_and_store(data_dir: Path, db_path: Path, started_at: str) -> None:
             embeddings = reused_vecs
             if _read_meta_timestamp(data_dir) != anchor:
                 continue
-            if _store_with_retry(db_path, embeddings):
+            stored = _store_with_retry(db_path, embeddings, is_current=_still_current)
+            if stored is None:
+                continue
+            if stored:
                 _update_meta_embeddings(data_dir, len(embeddings), expect_anchor=anchor)
                 write_state(data_dir, "complete", done=0, total=0, started_at=started_at)
-            else:
-                write_state(
-                    data_dir,
-                    "deferred",
-                    done=0,
-                    total=0,
-                    started_at=started_at,
-                    detail="index locked; re-run `synaptiq analyze` to encode",
-                )
-            return
+                return anchor
+            write_state(
+                data_dir,
+                "deferred",
+                done=0,
+                total=0,
+                started_at=started_at,
+                detail="index locked; re-run `synaptiq analyze` to encode",
+            )
+            return None
 
         write_state(data_dir, "encoding", done=0, total=pending, started_at=started_at)
 
@@ -487,19 +529,22 @@ def _encode_and_store(data_dir: Path, db_path: Path, started_at: str) -> None:
         # (f) Store under the single-writer lock (retry → deferred). Progress is
         # reported against the pending delta (see above), so a completed encode
         # reads "pending/pending".
-        if _store_with_retry(db_path, embeddings):
+        stored = _store_with_retry(db_path, embeddings, is_current=_still_current)
+        if stored is None:
+            continue
+        if stored:
             _update_meta_embeddings(data_dir, len(embeddings), expect_anchor=anchor)
             write_state(data_dir, "complete", done=pending, total=pending, started_at=started_at)
-        else:
-            write_state(
-                data_dir,
-                "deferred",
-                done=pending,
-                total=pending,
-                started_at=started_at,
-                detail="index locked; re-run `synaptiq analyze` to encode",
-            )
-        return
+            return anchor
+        write_state(
+            data_dir,
+            "deferred",
+            done=pending,
+            total=pending,
+            started_at=started_at,
+            detail="index locked; re-run `synaptiq analyze` to encode",
+        )
+        return None
 
     # Ran out of generations — the index kept changing under us.
     logger.info(

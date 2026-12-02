@@ -371,6 +371,18 @@ def process_parsing(
         # the field docstring) so calls.py doesn't have to recompute them.
         parse_data.symbol_ids = symbol_ids
 
+        # Barrel re-exports (``export ... from``) folded into the File node's
+        # manifest signature, so retargeting one re-resolves the importers.
+        reexports = sorted(
+            f"{imp.module}|{','.join(sorted(imp.names)) or '*'}"
+            for imp in parse_data.parse_result.imports
+            if imp.is_reexport
+        )
+        if reexports:
+            file_node = graph.get_node(file_id)
+            if file_node is not None:
+                file_node.properties["reexports"] = reexports
+
         # Build class -> base class names for storing on class nodes.
         class_bases: dict[str, list[str]] = {}
         for cls_name, kind, parent_name in parse_data.parse_result.heritage:
@@ -393,6 +405,7 @@ def process_parsing(
             props: dict[str, Any] = {}
             if symbol.decorators:
                 props["decorators"] = symbol.decorators
+            props.update(symbol.properties)
             if symbol.kind == "class" and symbol.name in class_bases:
                 props["bases"] = class_bases[symbol.name]
 

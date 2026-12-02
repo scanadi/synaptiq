@@ -39,6 +39,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import PurePosixPath
 
 from synaptiq.core.graph.graph import KnowledgeGraph
 from synaptiq.core.ingestion.imports import _module_forms, importable_identities
@@ -56,6 +57,7 @@ from synaptiq.core.ingestion.manifest import (
     diff_manifests,
 )
 from synaptiq.core.ingestion.walker import FileEntry
+from synaptiq.core.ingestion.workspace import alias_matches, is_entry_stem, package_for_path
 
 __all__ = [
     "FILE_RATIO_THRESHOLD",
@@ -66,6 +68,7 @@ __all__ = [
     "REASON_NO_MANIFEST",
     "REASON_VERSION_MISMATCH",
     "REASON_CORRUPT_MANIFEST",
+    "REASON_WORKSPACE_CHANGED",
     "REASON_FILE_RATIO",
     "REASON_SYMBOL_RATIO",
     "REASON_INCREMENTAL",
@@ -93,6 +96,8 @@ __all__ = [
 #: Fraction of files that may change before a full rebuild is preferred.
 FILE_RATIO_THRESHOLD = 0.30
 
+_JS_TS_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"})
+
 #: Fraction of symbols that may be *structurally* affected before full rebuild.
 SYMBOL_RATIO_THRESHOLD = 0.40
 
@@ -101,25 +106,24 @@ SYMBOL_RATIO_THRESHOLD = 0.40
 # ---------------------------------------------------------------------------
 #
 # Incremental applies defer the genuinely-global phases (communities, processes,
-# FTS, HNSW) and leave coupling untouched. A *consolidation* — the existing full
-# rebuild, which recomputes all of them and stamps a fresh manifest (a free
-# consolidator) — is forced when the cumulative structural change since the last
-# consolidation crosses a symbol-ratio threshold (D5), after N applies, once the
-# index has been unconsolidated for too long, or when git HEAD moved (coupling
-# depends solely on git history — D8). All env-overridable, mirroring W1.1's
-# MAX_STALENESS_SECONDS (design §12 W3.2e risk note).
+# HNSW; FTS is engine-maintained) and leave coupling untouched. A
+# *consolidation* — the existing full rebuild, which recomputes all of them and
+# stamps a fresh manifest (a free consolidator) — is forced when the cumulative
+# structural change since the last consolidation crosses a symbol-ratio
+# threshold (D5), after N applies, or (when the caller passes ``now`` — the
+# watcher does, CLI ``analyze`` does not) once the index has been unconsolidated
+# for too long. All env-overridable, mirroring W1.1's MAX_STALENESS_SECONDS
+# (design §12 W3.2e risk note). A git HEAD move no longer consolidates
+# (superseding D8's gate): the apply marks coupling stale
+# (``IndexPending.coupling_stale``) and the next full build refreshes it.
 
 #: Cumulative affected-symbol ratio since last consolidation that forces one (D5).
-CONSOLIDATION_SYMBOL_RATIO = float(
-    os.environ.get("SYNAPTIQ_CONSOLIDATION_SYMBOL_RATIO", "0.12")
-)
+CONSOLIDATION_SYMBOL_RATIO = float(os.environ.get("SYNAPTIQ_CONSOLIDATION_SYMBOL_RATIO", "0.12"))
 #: Incremental applies since last consolidation that force one (design's "N").
 CONSOLIDATION_APPLY_LIMIT = int(os.environ.get("SYNAPTIQ_CONSOLIDATION_APPLIES", "50"))
 #: Wall-clock ceiling (seconds) since the last consolidation (mirrors W1.1's
 #: MAX_STALENESS_SECONDS default so the two staleness bounds agree).
-CONSOLIDATION_MAX_SECONDS = float(
-    os.environ.get("SYNAPTIQ_CONSOLIDATION_MAX_SECONDS", "600")
-)
+CONSOLIDATION_MAX_SECONDS = float(os.environ.get("SYNAPTIQ_CONSOLIDATION_MAX_SECONDS", "600"))
 
 # ---------------------------------------------------------------------------
 # Full-rebuild reason codes (surfaced for diagnostics / status / tests)
@@ -133,6 +137,10 @@ REASON_VERSION_MISMATCH = "version_mismatch"
 #: Previous manifest's ``full_fingerprint`` disagrees with its own file rows —
 #: a corrupt / partial manifest (§8 triggers 3/5, planner-checkable subset).
 REASON_CORRUPT_MANIFEST = "corrupt_manifest"
+#: A ``package.json`` name/exports/entry field changed (or a package appeared or
+#: vanished). Not a walked file, so the content diff cannot scope it; any bare
+#: ``@scope/pkg`` resolution may have moved.
+REASON_WORKSPACE_CHANGED = "workspace_changed"
 #: Changed-file ratio crossed :data:`FILE_RATIO_THRESHOLD` (§6.3).
 REASON_FILE_RATIO = "file_ratio_exceeded"
 #: Affected-symbol ratio crossed :data:`SYMBOL_RATIO_THRESHOLD` (§6.3).
@@ -145,7 +153,8 @@ REASON_CONSOLIDATE_SYMBOL_RATIO = "consolidate_symbol_ratio"
 REASON_CONSOLIDATE_APPLY_LIMIT = "consolidate_apply_limit"
 #: Consolidation forced: index unconsolidated past the staleness ceiling (§9).
 REASON_CONSOLIDATE_STALENESS = "consolidate_staleness"
-#: Consolidation forced: git HEAD moved, so coupling is stale (§9 / D8).
+#: Former D8 gate (git HEAD moved). No longer emitted; kept so a
+#: ``meta.json`` written by an older build still renders in ``synaptiq status``.
 REASON_CONSOLIDATE_GIT_HEAD = "consolidate_git_head"
 
 
@@ -254,6 +263,139 @@ def _previous_manifest_is_consistent(previous: Manifest) -> bool:
     return recomputed == fingerprint
 
 
+def _file_id_path(node_id: str) -> str | None:
+    """``file:{path}:`` -> ``path`` (``None`` for any other node id)."""
+    if node_id.startswith("file:") and node_id.endswith(":"):
+        return node_id[len("file:") : -1]
+    return None
+
+
+def _barrel_closure(
+    previous: Manifest,
+    current: Manifest,
+    diff: ManifestDiff,
+    target_files: set[str],
+    relinked: set[str],
+) -> set[str]:
+    """Unchanged files that resolve names *through* a barrel whose answer may move.
+
+    A JS/TS importer of a barrel has an IMPORTS edge to the barrel only, never
+    to the file the barrel re-exports, so the depth-1 closure misses it when:
+
+    * a file behind one or more barrels changes identity or is deleted (incl. a
+      nested barrel retarget) — every barrel re-exporting it, transitively, is
+      found over the previous manifest's ``reexports`` edges;
+    * a barrel's unresolved re-export now resolves to an added file
+      (``relinked``) — its re-export edge did not exist yet;
+    * an added file is a better-ranked package entry (``exports`` ``types``
+      target) than the one a package specifier resolved to.
+
+    Returns the importers of those barrels / packages (not yet pulled ones too).
+    """
+    reexported_by: dict[str, set[str]] = {}
+    for path, fm in previous.files.items():
+        for edge in fm.out_edges:
+            if edge.rel_type == "imports" and edge.reexports:
+                tgt = _file_id_path(edge.tgt)
+                if tgt is not None:
+                    reexported_by.setdefault(tgt, set()).add(path)
+
+    barrels: set[str] = {p for p in relinked if PurePosixPath(p).suffix in _JS_TS_SUFFIXES}
+    frontier = list(target_files | barrels)
+    seen = set(frontier)
+    while frontier:
+        nxt: list[str] = []
+        for path in frontier:
+            for barrel in reexported_by.get(path, ()):
+                if barrel not in seen:
+                    seen.add(barrel)
+                    barrels.add(barrel)
+                    nxt.append(barrel)
+        frontier = nxt
+
+    package_dirs: set[str] = set()
+    stems = current.index.workspace_entry_stems
+    if stems:
+        packages = current.index.workspace_packages
+        for path in diff.added_files:
+            if PurePosixPath(path).suffix in _JS_TS_SUFFIXES and is_entry_stem(path, stems):
+                pkg_name = package_for_path(path, packages)
+                package_dirs |= {d for d, name in packages.items() if name == pkg_name and d}
+
+    if not barrels and not package_dirs:
+        return set()
+    pulled: set[str] = set()
+    for path, fm in previous.files.items():
+        if path not in diff.unchanged_files:
+            continue
+        for edge in fm.out_edges:
+            if edge.rel_type != "imports":
+                continue
+            tgt = _file_id_path(edge.tgt)
+            if tgt is None:
+                continue
+            if tgt in barrels or any(tgt.startswith(d + "/") for d in package_dirs):
+                pulled.add(path)
+                break
+    return pulled
+
+
+def _preferred_target_closure(
+    previous: Manifest, current: Manifest, diff: ManifestDiff
+) -> set[str]:
+    """Unchanged files whose *resolved* JS/TS import may now prefer an added file.
+
+    ``./foo`` resolved to ``foo.tsx`` ranks a new ``foo.ts`` first; ``./lib``
+    resolved to ``lib/index.ts`` ranks a new ``lib.ts`` first; a multi-target
+    ``*`` alias ranks a new file under an earlier target first. The manifest
+    keeps only the import's target file, so pull every importer of an existing
+    file that shares an exact module identity (extension-less path, or the
+    directory of an ``index`` file) with an added file or its alias twin.
+    """
+
+    def exact_identities(path: str) -> set[str]:
+        stem = str(PurePosixPath(path).with_suffix(""))
+        forms = {stem}
+        if PurePosixPath(stem).name == "index":
+            forms.add(str(PurePosixPath(stem).parent))
+        return forms
+
+    added = [p for p in diff.added_files if PurePosixPath(p).suffix in _JS_TS_SUFFIXES]
+    if not added:
+        return set()
+    wanted: set[str] = set()
+    for path in added:
+        wanted |= exact_identities(path)
+        for group in current.index.workspace_alias_groups:
+            for prefix in group:
+                if prefix and not path.startswith(prefix + "/"):
+                    continue
+                rest = path[len(prefix) + 1 :] if prefix else path
+                for other in group:
+                    if other != prefix:
+                        wanted |= exact_identities(f"{other}/{rest}" if other else rest)
+
+    identities: dict[str, bool] = {}
+    pulled: set[str] = set()
+    for path, fm in previous.files.items():
+        if path not in diff.unchanged_files:
+            continue
+        for edge in fm.out_edges:
+            if edge.rel_type != "imports":
+                continue
+            tgt = _file_id_path(edge.tgt)
+            if tgt is None or PurePosixPath(tgt).suffix not in _JS_TS_SUFFIXES:
+                continue
+            hit = identities.get(tgt)
+            if hit is None:
+                hit = bool(exact_identities(tgt) & wanted)
+                identities[tgt] = hit
+            if hit:
+                pulled.add(path)
+                break
+    return pulled
+
+
 def plan_incremental(
     previous: Manifest | None,
     current: Manifest,
@@ -335,8 +477,33 @@ def plan_incremental(
     added_identities: set[str] = set()
     for path in diff.added_files:
         added_identities |= importable_identities(path)
+    # Workspace specifiers (``@scope/pkg``, ``@scope/pkg/sub``) carry no path
+    # forms, and ``exports`` may map a sub-path to a renamed file. So a file
+    # added inside a package pulls every unresolved import of that package name.
+    added_packages: set[str] = set()
+    for path in diff.added_files:
+        pkg_name = package_for_path(path, current.index.workspace_packages)
+        if pkg_name:
+            added_packages.add(pkg_name)
+    # tsconfig ``paths`` aliases (``@app/*``) carry no path forms either; any
+    # added JS/TS file may be an alias target, so pull unresolved alias imports.
+    added_aliases: list[str] = []
+    if any(PurePosixPath(p).suffix in _JS_TS_SUFFIXES for p in diff.added_files):
+        added_aliases = current.index.workspace_aliases
+    # ``baseUrl`` roots bare specifiers: an added ``<base>/core/log.ts`` also
+    # answers to ``core/log``.
+    for base_url in current.index.workspace_base_urls:
+        for path in diff.added_files:
+            if PurePosixPath(path).suffix in _JS_TS_SUFFIXES and (
+                not base_url or path.startswith(base_url + "/")
+            ):
+                added_identities |= importable_identities(
+                    path[len(base_url) + 1 :] if base_url else path
+                )
 
     dependents: set[str] = set()
+    #: Pulled because an unresolved import may now resolve (barrel-closure seeds).
+    relinked: set[str] = set()
     # Single pass over unchanged files, unioning both closure sources. Restricting
     # to unchanged files keeps `dependents` the *pure* closure — changed/added
     # files are already reparsed for their own edits, and deleted files are gone.
@@ -349,13 +516,22 @@ def plan_incremental(
                 if edge.rel_type in RESOLVER_REL_TYPES and edge.tgt in affected_targets:
                     pulled = True
                     break
-        if not pulled and added_identities and fm.unresolved_imports:
+        # Checked even when already pulled: a relinked file seeds the barrel closure.
+        if added_identities and fm.unresolved_imports:
             for module in fm.unresolved_imports:
-                if _module_forms(module) & added_identities:
+                if (
+                    _module_forms(module) & added_identities
+                    or any(module == pkg or module.startswith(pkg + "/") for pkg in added_packages)
+                    or alias_matches(module, added_aliases)
+                ):
                     pulled = True
+                    relinked.add(path)
                     break
         if pulled:
             dependents.add(path)
+
+    dependents |= _barrel_closure(previous, current, diff, target_files, relinked)
+    dependents |= _preferred_target_closure(previous, current, diff)
 
     files_to_reparse = set(diff.changed) | set(diff.added_files) | dependents
     files_unchanged_to_carry = set(diff.unchanged_files) - dependents
@@ -377,6 +553,8 @@ def plan_incremental(
         full_rebuild, reason = True, REASON_VERSION_MISMATCH
     elif not _previous_manifest_is_consistent(previous):
         full_rebuild, reason = True, REASON_CORRUPT_MANIFEST
+    elif previous.index.workspace_fingerprint != current.index.workspace_fingerprint:
+        full_rebuild, reason = True, REASON_WORKSPACE_CHANGED
     elif file_ratio > file_ratio_threshold:
         full_rebuild, reason = True, REASON_FILE_RATIO
     elif symbol_ratio > symbol_ratio_threshold:
@@ -417,7 +595,6 @@ def should_consolidate(
     previous: Manifest,
     plan: IncrementalPlan,
     *,
-    git_head_moved: bool = False,
     now: float | None = None,
     symbol_ratio: float = CONSOLIDATION_SYMBOL_RATIO,
     apply_limit: int = CONSOLIDATION_APPLY_LIMIT,
@@ -425,25 +602,22 @@ def should_consolidate(
 ) -> tuple[bool, str]:
     """Should this incremental apply instead consolidate (run a full rebuild)?
 
-    Pure — the caller (W3.2e watcher / analyze) supplies ``git_head_moved`` (a
-    cheap ``git rev-parse HEAD`` compared to ``previous.index.git_head``) and
-    ``now`` (``time.time()``). Consolidation = the existing full rebuild, which
-    recomputes every deferred global phase and stamps a fresh manifest, so this
-    is the single place the design's §9 gates live:
+    Pure — the caller supplies ``now`` (``time.time()``) to enable the staleness
+    ceiling; ``None`` disables it (CLI ``analyze``). Consolidation = the
+    existing full rebuild, which recomputes every deferred global phase and stamps
+    a fresh manifest, so this is the single place the design's §9 gates live:
 
-    * **git HEAD moved** ⇒ coupling is stale (D8).
     * **cumulative affected-symbol ratio** (this burst included) crossed D5.
     * **N applies** elapsed since the last consolidation.
     * **staleness ceiling** — unconsolidated longer than ``max_seconds``.
+
+    A git HEAD move is not a gate: the caller marks coupling stale.
 
     Returns ``(should_consolidate, reason_code)`` — reason is ``""`` when a
     scoped incremental apply is fine. Assumes ``plan`` is an incremental plan
     (``full_rebuild_required is False``); a full-rebuild plan already consolidates
     for its own reason, so callers check that first.
     """
-    if git_head_moved:
-        return True, REASON_CONSOLIDATE_GIT_HEAD
-
     pending = previous.index.pending
     total = plan.total_symbol_count
     # Fold in THIS burst so the gate fires *before* applying a delta that crosses
@@ -546,8 +720,15 @@ def build_current_manifest(
         manifest_version=CURRENT_MANIFEST_VERSION,
         tool_version=tool_version,
         git_head=git_head,
+        shas_head=git_head,
         full_fingerprint=compute_fingerprint({p: f.content_sha for p, f in files.items()}),
         consolidated_at="",
         pending=IndexPending(),
+        workspace_fingerprint=reparsed_manifest.index.workspace_fingerprint,
+        workspace_packages=reparsed_manifest.index.workspace_packages,
+        workspace_aliases=reparsed_manifest.index.workspace_aliases,
+        workspace_base_urls=reparsed_manifest.index.workspace_base_urls,
+        workspace_alias_groups=reparsed_manifest.index.workspace_alias_groups,
+        workspace_entry_stems=reparsed_manifest.index.workspace_entry_stems,
     )
     return Manifest(index=index, files=files)

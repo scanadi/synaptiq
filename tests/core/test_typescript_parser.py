@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from synaptiq.core.parsers.typescript import TypeScriptParser
 
 # ---------------------------------------------------------------------------
@@ -284,3 +286,117 @@ class TestVariableTypeInference:
         names = {vt.var_name for vt in result.variable_types}
         assert "pool" in names
         assert "cfg" in names
+
+
+# ---------------------------------------------------------------------------
+# Function-valued object properties
+# ---------------------------------------------------------------------------
+
+_FIXTURE_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "ts_object_properties"
+
+
+def _methods(result) -> dict:
+    return {f"{s.class_name}.{s.name}": s for s in result.symbols if s.kind == "method"}
+
+
+class TestObjectPropertyFunctions:
+    """A ``pair`` whose value is a function becomes a method symbol."""
+
+    def test_arrow_property_in_call_argument_becomes_method(self) -> None:
+        source = (_FIXTURE_DIR / "packages/auth/plugin.ts").read_text()
+        result = TypeScriptParser().parse(source, "packages/auth/plugin.ts")
+
+        methods = _methods(result)
+        # Owner is the variable the call result is assigned to, not the callee.
+        on_event = methods["plugin.onEvent"]
+        assert (on_event.start_line, on_event.end_line) == (11, 19)
+        assert on_event.properties == {"object_property": True, "escapes": True, "cols": [4, 5]}
+        # Nested object: the owner is the enclosing pair key.
+        assert methods["subscription.authorizeReference"].properties["escapes"] is True
+
+    def test_function_expression_property_becomes_method(self) -> None:
+        result = TypeScriptParser().parse(
+            "export const hooks = {\n  fnExpr: function () {\n    helper();\n  },\n};\n",
+            "hooks.ts",
+        )
+        assert _methods(result)["hooks.fnExpr"].signature == "fnExpr()"
+
+    def test_builder_call_property_becomes_method(self) -> None:
+        source = (_FIXTURE_DIR / "apps/server/billing.ts").read_text()
+        result = TypeScriptParser().parse(source, "apps/server/billing.ts")
+
+        methods = _methods(result)
+        get_pricing = methods["billingRouter.getCurrentPricing"]
+        assert (get_pricing.start_line, get_pricing.end_line) == (9, 14)
+        # A builder procedure with a call-free resolver is still a symbol.
+        assert "billingRouter.getStripeBillingStatus" in methods
+
+    def test_array_element_pair_functions_not_symbols(self) -> None:
+        source = (_FIXTURE_DIR / "scripts/scenarios.ts").read_text()
+        result = TypeScriptParser().parse(source, "scripts/scenarios.ts")
+        assert not any(s.name == "run" for s in result.symbols)
+
+        nested = TypeScriptParser().parse(
+            "export const cfg = [{ inner: { run: () => go() } }];\n", "n.ts"
+        )
+        assert not any(s.name == "run" for s in nested.symbols)
+
+        plugin = TypeScriptParser().parse(
+            (_FIXTURE_DIR / "packages/auth/plugin.ts").read_text(), "plugin.ts"
+        )
+        assert not any(s.name in ("handler", "matcher") for s in plugin.symbols)
+
+    def test_non_escaping_object_property_not_marked_escaping(self) -> None:
+        result = TypeScriptParser().parse(
+            "const local = {\n  compute: () => helper(),\n};\n", "local.ts"
+        )
+        assert _methods(result)["local.compute"].properties == {
+            "object_property": True,
+            "cols": [2, 25],
+        }
+
+    def test_returned_object_owner_is_enclosing_function(self) -> None:
+        result = TypeScriptParser().parse(
+            "function makeHooks() {\n  return { onDone: () => finish() };\n}\n",
+            "make.ts",
+        )
+        assert _methods(result)["makeHooks.onDone"].properties["escapes"] is True
+
+    def test_identifier_and_data_values_not_symbols(self) -> None:
+        result = TypeScriptParser().parse(
+            "export const cfg = { onSuccess: handleSuccess, retries: 3, "
+            "[computed]: () => x(), 'a-b': () => y(), limit: debounce(() => z(), 5), "
+            "ids: rows.map((r) => r.id), ready: load().then(() => done()) };",
+            "cfg.ts",
+        )
+        assert [s for s in result.symbols if s.kind == "method"] == []
+
+    def test_shorthand_method_in_escaping_object_marked(self) -> None:
+        result = TypeScriptParser().parse(
+            "export const hooks = {\n  shorthand(x: number) {\n    return x;\n  },\n};\n",
+            "hooks.ts",
+        )
+        assert _methods(result)["hooks.shorthand"].properties == {"escapes": True, "cols": [2, 3]}
+
+    def test_class_method_owner_unchanged(self) -> None:
+        result = TypeScriptParser().parse(
+            "class S {\n  run() {\n    reg({ onDone: () => this.finish() });\n  }\n"
+            "  finish() {}\n}\n",
+            "s.ts",
+        )
+        methods = _methods(result)
+        assert {"S.run", "S.finish"} <= set(methods)
+        assert methods["S.run"].properties == {}
+
+    def test_escape_by_name_is_scoped(self) -> None:
+        """``lib(x)`` makes ``x`` escape only inside the scope that declares it."""
+        result = TypeScriptParser().parse(
+            "function a() {\n  const x = { run: () => go() };\n  return 1;\n}\n"
+            "function b() {\n  const x = 2;\n  lib(x);\n}\n"
+            "function c() {\n  const y = { run: () => go() };\n  lib(y);\n}\n",
+            "scoped.ts",
+        )
+        methods = _methods(result)
+        assert "escapes" not in methods["x.run"].properties
+        assert methods["y.run"].properties["escapes"] is True
+        assert not any("_escapes_by_name" in s.properties for s in result.symbols)

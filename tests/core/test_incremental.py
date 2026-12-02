@@ -889,14 +889,19 @@ def test_added_file_pulls_in_unchanged_importer_via_unresolved_import():
     file's importable identity is pulled into re-resolution."""
     imp_sigs = {generate_id(NodeLabel.FILE, "src/importer.py"): "s"}
     prev = _manifest(
-        [_fm("src/importer.py", "I1", imp_sigs, unresolved_imports=["src.late"]),
-         *[_filler(i) for i in range(9)]]
+        [
+            _fm("src/importer.py", "I1", imp_sigs, unresolved_imports=["src.late"]),
+            *[_filler(i) for i in range(9)],
+        ]
     )
     # late.py is added; importer.py is otherwise unchanged.
     late = _fm("src/late.py", "L1", {generate_id(NodeLabel.FILE, "src/late.py"): "s"})
     curr = _manifest(
-        [_fm("src/importer.py", "I1", imp_sigs, unresolved_imports=["src.late"]),
-         late, *[_filler(i) for i in range(9)]]
+        [
+            _fm("src/importer.py", "I1", imp_sigs, unresolved_imports=["src.late"]),
+            late,
+            *[_filler(i) for i in range(9)],
+        ]
     )
 
     plan = plan_incremental(prev, curr)
@@ -911,13 +916,18 @@ def test_added_file_does_not_pull_unrelated_unresolved_import():
     """A non-matching unresolved import (external gem/stdlib) is never pulled in."""
     imp_sigs = {generate_id(NodeLabel.FILE, "src/importer.py"): "s"}
     prev = _manifest(
-        [_fm("src/importer.py", "I1", imp_sigs, unresolved_imports=["requests"]),
-         *[_filler(i) for i in range(9)]]
+        [
+            _fm("src/importer.py", "I1", imp_sigs, unresolved_imports=["requests"]),
+            *[_filler(i) for i in range(9)],
+        ]
     )
     late = _fm("src/late.py", "L1", {generate_id(NodeLabel.FILE, "src/late.py"): "s"})
     curr = _manifest(
-        [_fm("src/importer.py", "I1", imp_sigs, unresolved_imports=["requests"]),
-         late, *[_filler(i) for i in range(9)]]
+        [
+            _fm("src/importer.py", "I1", imp_sigs, unresolved_imports=["requests"]),
+            late,
+            *[_filler(i) for i in range(9)],
+        ]
     )
 
     plan = plan_incremental(prev, curr)
@@ -929,13 +939,18 @@ def test_added_file_closure_matches_source_root_layout():
     """src/pkg/late.py added matches an unchanged file that imported `pkg.late`."""
     imp_sigs = {generate_id(NodeLabel.FILE, "app.py"): "s"}
     prev = _manifest(
-        [_fm("app.py", "A1", imp_sigs, unresolved_imports=["pkg.late"]),
-         *[_filler(i) for i in range(9)]]
+        [
+            _fm("app.py", "A1", imp_sigs, unresolved_imports=["pkg.late"]),
+            *[_filler(i) for i in range(9)],
+        ]
     )
     late = _fm("src/pkg/late.py", "L1", {generate_id(NodeLabel.FILE, "src/pkg/late.py"): "s"})
     curr = _manifest(
-        [_fm("app.py", "A1", imp_sigs, unresolved_imports=["pkg.late"]),
-         late, *[_filler(i) for i in range(9)]]
+        [
+            _fm("app.py", "A1", imp_sigs, unresolved_imports=["pkg.late"]),
+            late,
+            *[_filler(i) for i in range(9)],
+        ]
     )
 
     plan = plan_incremental(prev, curr)
@@ -961,8 +976,12 @@ def test_repair_inbound_pulls_dependents_of_body_only_files():
     # b.py body-only (bar keeps its identity).
     curr = _manifest(
         [
-            _fm("src/a.py", "A1", {FILE_A: "s", FUNC_FOO: "f1"},
-                out_edges=[EdgeRef(CALLS, FUNC_FOO, FUNC_BAR)]),
+            _fm(
+                "src/a.py",
+                "A1",
+                {FILE_A: "s", FUNC_FOO: "f1"},
+                out_edges=[EdgeRef(CALLS, FUNC_FOO, FUNC_BAR)],
+            ),
             _fm("src/b.py", "B2", {FILE_B: "s", FUNC_BAR: "b1"}),
         ]
     )
@@ -1024,12 +1043,19 @@ def _incremental_plan(previous: Manifest, *, affected_this_burst: int = 0) -> In
     return plan
 
 
-def test_consolidate_when_git_head_moved():
-    """D8: git HEAD moved ⇒ consolidate (coupling stale), highest precedence."""
-    prev = _consol_manifest(git_head="head0")
+def test_git_head_move_is_not_a_consolidation_gate():
+    """Supersedes D8: no gate fires on a HEAD move, and the staleness
+    ceiling is off when the caller passes no ``now`` (CLI analyze)."""
+    import inspect
+    from datetime import datetime, timedelta, timezone
+
+    assert "git_head_moved" not in inspect.signature(should_consolidate).parameters
+    stale = datetime.now(timezone.utc) - timedelta(seconds=CONSOLIDATION_MAX_SECONDS * 1000)
+    prev = _consol_manifest(total_symbols=1000, git_head="head0", consolidated_at=stale.isoformat())
     plan = _incremental_plan(prev, affected_this_burst=1)
-    do, why = should_consolidate(prev, plan, git_head_moved=True)
-    assert do and why == REASON_CONSOLIDATE_GIT_HEAD
+    do, why = should_consolidate(prev, plan, now=None)
+    assert not do and why == ""
+    assert why != REASON_CONSOLIDATE_GIT_HEAD
 
 
 def test_consolidate_when_symbol_ratio_crossed():
@@ -1037,7 +1063,7 @@ def test_consolidate_when_symbol_ratio_crossed():
     # 100 symbols; pending already 10 affected; this burst adds 5 → 15/100 = 0.15 > 0.12.
     prev = _consol_manifest(total_symbols=100, affected=10)
     plan = _incremental_plan(prev, affected_this_burst=5)
-    do, why = should_consolidate(prev, plan, git_head_moved=False)
+    do, why = should_consolidate(prev, plan)
     assert do and why == REASON_CONSOLIDATE_SYMBOL_RATIO
 
 
@@ -1046,7 +1072,7 @@ def test_no_consolidate_under_symbol_ratio():
     # pending 5 + this burst 2 = 7/100 = 0.07 < 0.12.
     prev = _consol_manifest(total_symbols=100, affected=5)
     plan = _incremental_plan(prev, affected_this_burst=2)
-    do, why = should_consolidate(prev, plan, git_head_moved=False)
+    do, why = should_consolidate(prev, plan)
     assert not do and why == ""
 
 
@@ -1054,7 +1080,7 @@ def test_consolidate_after_n_applies():
     """N applies since last consolidation ⇒ consolidate (design's N gate)."""
     prev = _consol_manifest(total_symbols=1000, applies=CONSOLIDATION_APPLY_LIMIT - 1)
     plan = _incremental_plan(prev, affected_this_burst=1)  # tiny — ratio gate quiet
-    do, why = should_consolidate(prev, plan, git_head_moved=False)
+    do, why = should_consolidate(prev, plan)
     assert do and why == REASON_CONSOLIDATE_APPLY_LIMIT
 
 
@@ -1066,7 +1092,7 @@ def test_consolidate_after_staleness_ceiling():
     prev = _consol_manifest(total_symbols=1000, consolidated_at=stale.isoformat())
     plan = _incremental_plan(prev, affected_this_burst=1)
     now = datetime.now(timezone.utc).timestamp()
-    do, why = should_consolidate(prev, plan, git_head_moved=False, now=now)
+    do, why = should_consolidate(prev, plan, now=now)
     assert do and why == REASON_CONSOLIDATE_STALENESS
 
 
@@ -1078,7 +1104,7 @@ def test_no_consolidate_when_all_gates_quiet():
     prev = _consol_manifest(total_symbols=1000, affected=1, applies=1, consolidated_at=fresh)
     plan = _incremental_plan(prev, affected_this_burst=1)
     now = datetime.now(timezone.utc).timestamp()
-    do, why = should_consolidate(prev, plan, git_head_moved=False, now=now)
+    do, why = should_consolidate(prev, plan, now=now)
     assert not do and why == ""
 
 

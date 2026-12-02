@@ -76,4 +76,4 @@ class TestToolSchemaBudgets:
         assert found == budgeted
         for tool in TOOLS:
             if tool.name in budgeted:
-                assert "max_tokens" in tool.inputSchema["properties"], tool.name
+                assert "max_tokens" in tool.input_schema["properties"], tool.name

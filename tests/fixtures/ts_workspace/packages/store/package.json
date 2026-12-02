@@ -1,0 +1,4 @@
+{
+  "name": "@acme/store",
+  "types": "./src/index.ts"
+}

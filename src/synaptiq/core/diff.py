@@ -272,7 +272,7 @@ class _SideGraph:
 
     def finalise(self) -> None:
         """Materialise nodes and changed-file-scoped relationships."""
-        from synaptiq.core.ingestion.calls import _CALL_BLOCKLIST
+        from synaptiq.core.ingestion.calls import _CALL_BLOCKLIST, is_object_literal_member
         from synaptiq.core.ingestion.parser_phase import (
             _KIND_TO_LABEL,
             assign_symbol_ids,
@@ -299,11 +299,30 @@ class _SideGraph:
                     class_name=symbol.class_name,
                     language=fpd.language,
                     is_exported=symbol.name in exported,
+                    properties=dict(symbol.properties),
                 )
                 name_index.setdefault(symbol.name, []).append(symbol_id)
                 spans.setdefault(fpd.file_path, []).append(
                     (symbol.start_line, symbol.end_line, symbol_id)
                 )
+
+        # Bare names never reach object-literal members (same rule as calls.py).
+        classes_by_file: dict[str, set[str]] = {}
+        for node in self.nodes.values():
+            if node.label == NodeLabel.CLASS:
+                classes_by_file.setdefault(node.file_path, set()).add(node.name)
+        for name, ids in list(name_index.items()):
+            kept = [
+                i
+                for i in ids
+                if not is_object_literal_member(
+                    self.nodes[i], classes_by_file.get(self.nodes[i].file_path, set())
+                )
+            ]
+            if kept:
+                name_index[name] = kept
+            else:
+                del name_index[name]
 
         for fpd in self._files:
             file_id = generate_id(NodeLabel.FILE, fpd.file_path)

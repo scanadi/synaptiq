@@ -1,9 +1,11 @@
 """Compact index-freshness trailer for MCP tool/resource responses (W4.5).
 
-Distills two cheap file reads — ``meta.json`` and ``embeddings_state.json``
-— into a single bracketed line, e.g.::
+Distills ``meta.json``, ``embeddings_state.json`` and the source drift since
+the index (:func:`synaptiq.core.drift.safe_compute_drift`: read-only git
+listings plus a content hash of each candidate file) into a single bracketed
+line, e.g.::
 
-    [index: 4m old · embeddings: complete]
+    [index: 4m old · embeddings: complete · 1 changed, 1 new source files since index @3504f5e]
     [index: 12s old · embeddings: encoding 12431/26203]
     [index: 2h old · embeddings: failed]
     [index: age unknown]
@@ -17,8 +19,9 @@ for every tool, and ``dispatch_resource`` for ``synaptiq://overview`` only)
 flows through, including proxy mode.
 
 Design constraints:
-  * Cheap — two small file reads, cached for a few seconds so a burst of
-    tool calls (or a chatty agent) doesn't turn into an I/O storm.
+  * Cheap — small file reads plus the drift check, cached for a few seconds
+    so a burst of tool calls (or a chatty agent) doesn't turn into an I/O
+    storm. Nothing here writes a file.
   * Never raises — any error (missing file, corrupt JSON, permission
     denied, ...) degrades to a partial trailer or an empty string, never
     an exception. A tool response must never fail because of this.
@@ -163,6 +166,17 @@ def _embeddings_fragment(data_dir: Path, meta: dict) -> str | None:
     return None
 
 
+def _drift_fragment(data_dir: Path) -> str | None:
+    """``1 changed, 1 new source files since index @abc1234 (HEAD def5678)``, or ``None``."""
+    try:
+        from synaptiq.core.drift import format_drift, safe_compute_drift
+
+        drift = safe_compute_drift(data_dir.parent, data_dir)
+        return (format_drift(drift) or None) if drift is not None else None
+    except Exception:
+        return None
+
+
 def _compute(data_dir: Path) -> str:
     """Build the trailer for *data_dir*, or ``""`` when there is no index."""
     meta_path = data_dir / _META_FILENAME
@@ -175,6 +189,9 @@ def _compute(data_dir: Path) -> str:
     embeddings = _embeddings_fragment(data_dir, meta)
     if embeddings:
         parts.append(f"embeddings: {embeddings}")
+    drift = _drift_fragment(data_dir)
+    if drift:
+        parts.append(drift)
 
     return "[" + " · ".join(parts) + "]"
 

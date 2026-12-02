@@ -1,5 +1,7 @@
 """Tests for REST endpoint linking."""
 
+import pytest
+
 from synaptiq.core.graph.graph import KnowledgeGraph
 from synaptiq.core.graph.model import GraphNode, NodeLabel, generate_id
 from synaptiq.core.ingestion.parser_phase import FileParseData
@@ -700,3 +702,121 @@ def test_prefilter_conservativeness():
                 f"pre-filter dropped a file with a real regex match "
                 f"(language={language!r}): {content!r}"
             )
+
+
+# ---------------------------------------------------------------------------
+# REST provenance role persisted in storage
+# ---------------------------------------------------------------------------
+
+_FLASK_SERVER = (
+    "from flask import Flask\n"
+    "\n"
+    "app = Flask(__name__)\n"
+    "\n"
+    "\n"
+    "def target():\n"
+    "    return 1\n"
+    "\n"
+    "\n"
+    '@app.route("/api/items")\n'
+    "def list_items():\n"
+    "    return target()\n"
+)
+_FLASK_CLIENT = (
+    'import requests\n\n\ndef client():\n    return requests.get("http://svc/api/items")\n'
+)
+
+
+def _rest_role(backend) -> list:
+    return backend.execute_raw(
+        "MATCH (a)-[r:CodeRelation]->(b) "
+        "WHERE a.name = 'client' AND b.name = 'list_items' AND r.rel_type = 'calls' "
+        "RETURN r.role"
+    )
+
+
+def test_rest_edge_role_persisted_full_and_incremental(tmp_path):
+    from synaptiq.core.ingestion.pipeline import run_incremental, run_pipeline, stamp_full_manifest
+    from synaptiq.core.storage.ladybug_backend import LadybugBackend
+    from synaptiq.mcp.tools import handle_impact
+
+    root = tmp_path / "repo"
+    files = {
+        "svc/server.py": _FLASK_SERVER,
+        "svc/client.py": _FLASK_CLIENT,
+        **{f"svc/f{i}.py": f"def fn{i}():\n    return {i}\n" for i in range(12)},
+    }
+    for rel, content in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+    backend = LadybugBackend()
+    backend.initialize(tmp_path / "db")
+    try:
+        graph, _ = run_pipeline(root, None, skip_embeddings=True)
+        backend.bulk_load(graph)
+        stamp_full_manifest(backend, graph, tool_version="test", git_head="head0")
+        assert _rest_role(backend) == [["rest"]]
+        assert "via REST" in handle_impact(backend, "target", depth=3)
+
+        # Incremental REST linking is scoped to re-parsed files on both sides
+        # (D7), so edit the client and the server.
+        (root / "svc/client.py").write_text(_FLASK_CLIENT + "# edited\n", encoding="utf-8")
+        (root / "svc/server.py").write_text(_FLASK_SERVER + "# edited\n", encoding="utf-8")
+        outcome = run_incremental(root, backend, tool_version="test")
+        assert not outcome.full_rebuild_required
+        assert _rest_role(backend) == [["rest"]]
+        assert "via REST" in handle_impact(backend, "target", depth=3)
+    finally:
+        backend.close()
+
+
+def _rest_rows(backend) -> list:
+    return backend.execute_raw(
+        "MATCH (a)-[r:CodeRelation]->(b) "
+        "WHERE r.rel_type = 'calls' AND r.role CONTAINS 'rest' "
+        "RETURN a.id, b.id, r.role, r.confidence ORDER BY a.id, b.id"
+    )
+
+
+def _write_rest_repo(root) -> dict[str, str]:
+    files = {
+        "svc/server.py": _FLASK_SERVER,
+        "svc/client.py": _FLASK_CLIENT,
+        **{f"svc/f{i}.py": f"def fn{i}():\n    return {i}\n" for i in range(12)},
+    }
+    for rel, content in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    return files
+
+
+@pytest.mark.parametrize(
+    "edited",
+    [("svc/client.py",), ("svc/server.py",), ("svc/client.py", "svc/server.py")],
+)
+def test_rest_edge_survives_one_sided_incremental_edit(tmp_path, edited):
+    """A REST link is refreshed on every incremental apply, whichever side changed."""
+    from synaptiq.core.ingestion.pipeline import run_incremental, run_pipeline, stamp_full_manifest
+    from synaptiq.core.storage.ladybug_backend import LadybugBackend
+
+    root = tmp_path / "repo"
+    files = _write_rest_repo(root)
+    backend = LadybugBackend()
+    backend.initialize(tmp_path / "db")
+    try:
+        graph, _ = run_pipeline(root, None, skip_embeddings=True)
+        backend.bulk_load(graph)
+        stamp_full_manifest(backend, graph, tool_version="test", git_head="head0")
+        full_rows = _rest_rows(backend)
+        assert [row[2] for row in full_rows] == ["rest"]
+
+        for rel in edited:
+            (root / rel).write_text(files[rel] + "# edited\n", encoding="utf-8")
+        outcome = run_incremental(root, backend, tool_version="test")
+        assert not outcome.full_rebuild_required
+        assert _rest_rows(backend) == full_rows
+    finally:
+        backend.close()

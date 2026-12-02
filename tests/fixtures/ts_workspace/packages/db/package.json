@@ -1,0 +1,19 @@
+{
+  "name": "@acme/db",
+  "main": "./dist/index.js",
+  "types": "./index.ts",
+  "exports": {
+    ".": {
+      "types": "./index.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./discounts": {
+      "types": "./lib/workspace-discounts-shared.ts",
+      "import": "./dist/lib/workspace-discounts-shared.js"
+    },
+    "./styles": {
+      "import": "./styles/tailwind.css"
+    }
+  }
+}

@@ -233,3 +233,41 @@ class TestRWLockTimeout:
             assert rw.readers == 1
         async with rw.writer():
             assert rw.writing is True
+
+
+class TestRWLockCancellation:
+    """A cancel landing just as the lock is granted is delivered."""
+
+    @pytest.mark.parametrize("kind", ["reader", "writer"])
+    @pytest.mark.parametrize("ticks", range(6))
+    async def test_cancel_right_after_grant_is_delivered(self, kind: str, ticks: int) -> None:
+        rw = AsyncRWLock()
+        held = asyncio.Event()
+        release = asyncio.Event()
+        finished_body = False
+
+        async def holder() -> None:
+            async with rw.writer():
+                held.set()
+                await release.wait()
+
+        async def waiter() -> None:
+            nonlocal finished_body
+            async with rw.reader() if kind == "reader" else rw.writer():
+                await asyncio.sleep(0.2)
+                finished_body = True
+
+        holder_task = asyncio.create_task(holder())
+        await held.wait()
+        task = asyncio.create_task(waiter())
+        for _ in range(3):
+            await asyncio.sleep(0)  # queue the waiter on the lock
+        release.set()
+        for _ in range(ticks):
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await holder_task
+        assert not finished_body
+        assert (rw.readers, rw.writing, rw.pending_writers) == (0, False, 0)

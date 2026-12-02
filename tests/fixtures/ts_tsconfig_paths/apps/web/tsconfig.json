@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json.schemastore.org/tsconfig",
+  "compilerOptions": {
+    "strict": true,
+    /* paths are relative to this file: no baseUrl */
+    "paths": {
+      "@app/*": ["./*"],
+      "@acme/contracts": ["../../packages/contracts"],
+      "@acme/contracts/*": ["../../packages/contracts/*"],
+      "@missing/*": ["./nope/*"],
+    },
+    // trailing commas and comments: tsconfig is JSONC
+  },
+}

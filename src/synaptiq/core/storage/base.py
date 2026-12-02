@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, runtime_checkable
 
 from synaptiq.core.graph.graph import KnowledgeGraph
 from synaptiq.core.graph.model import GraphNode, GraphRelationship
@@ -28,6 +28,24 @@ class SearchResult:
     file_path: str = ""
     label: str = ""
     snippet: str = ""
+
+class TraversalHit(NamedTuple):
+    """One node reached by :meth:`StorageBackend.traverse_with_depth`.
+
+    ``depth`` is the shortest-hop distance; ``confidence`` is the best product of
+    CALLS confidences over every path within the traversal's depth bound (which
+    may be longer than ``depth``); ``role`` and ``edge_confidence`` describe that
+    best path's last hop
+    (the edge touching ``node``). ``role`` uses the
+    :mod:`synaptiq.core.graph.edge_roles` encoding (``""`` = direct call).
+    """
+
+    node: GraphNode
+    depth: int
+    confidence: float = 1.0
+    role: str = ""
+    edge_confidence: float = 1.0
+
 
 @dataclass
 class NodeEmbedding:
@@ -162,8 +180,8 @@ class StorageBackend(Protocol):
 
     def traverse_with_depth(
         self, start_id: str, depth: int, direction: str = "callers"
-    ) -> list[tuple[GraphNode, int]]:
-        """Like :meth:`traverse` but returns ``(node, hop_distance)`` pairs."""
+    ) -> list[TraversalHit]:
+        """Like :meth:`traverse` but returns one :class:`TraversalHit` per node."""
         ...
 
     def get_callers_with_confidence(self, node_id: str) -> list[tuple[GraphNode, float]]:

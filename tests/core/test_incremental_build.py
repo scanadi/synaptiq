@@ -487,11 +487,10 @@ def test_file_addition_resolves_outbound_against_global_index(base_index, tmp_pa
     assert MAKE_USER in delta.dead_recount
 
 
-def test_rest_linking_runs_over_scoped_set(base_index, tmp_path):
-    """D7: rest_linking is re-run over the re-parsed set (both sides scoped)."""
+def test_rest_link_facts_ride_the_reparsed_file_node(base_index, tmp_path):
+    """The delta carries the re-parsed file's REST facts on its File
+    node; the link edge itself is joined after the apply by the link refresh."""
     _, _, previous = base_index
-    # Body edit inside call_ping so rest_self.py re-parses; its endpoint+client
-    # are both in the re-parse set, so the scoped rest link is reproduced.
     edited_rest = _REST_PY.replace(
         "return requests.get('/ping')", "x = 1\n    return requests.get('/ping')"
     )
@@ -500,9 +499,11 @@ def test_rest_linking_runs_over_scoped_set(base_index, tmp_path):
     _, plan, delta, _ = _plan_and_delta(edited, previous)
 
     assert plan.files_to_reparse == frozenset({"py/rest_self.py"})
-    add_pairs = {(r.source, r.target) for r in delta.edges_add}
-    # rest_linking produced the client -> endpoint CALLS edge within the scope.
-    assert (CALL_PING, PING) in add_pairs
+    assert (CALL_PING, PING) not in {(r.source, r.target) for r in delta.edges_add}
+    (file_node,) = [n for n in delta.nodes_upsert if n.id == "file:py/rest_self.py:"]
+    facts = file_node.properties["link_facts"]
+    assert [row[2] for row in facts["rest_calls"]] == [CALL_PING]
+    assert [row[2] for row in facts["rest_endpoints"]] == [PING]
 
 
 # ---------------------------------------------------------------------------

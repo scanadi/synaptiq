@@ -22,6 +22,8 @@ class SymbolInfo:
     signature: str = ""
     class_name: str = ""  # for methods: the owning class
     decorators: list[str] = field(default_factory=list)
+    # Extra node properties, merged into the graph node's ``properties``.
+    properties: dict[str, object] = field(default_factory=dict)
 
 @dataclass
 class ImportInfo:
@@ -31,6 +33,7 @@ class ImportInfo:
     names: list[str] = field(default_factory=list)  # imported names (e.g., ["join", "exists"])
     is_relative: bool = False
     alias: str = ""
+    is_reexport: bool = False  # ``export ... from`` (barrel re-export), JS/TS only
 
 @dataclass
 class CallInfo:
@@ -44,6 +47,9 @@ class CallInfo:
     # produce CALLS edges when resolved with high confidence — a global
     # fuzzy match on such a name is almost always noise.
     is_weak_ref: bool = False
+    # 0-based start column of the call, or -1 when the parser does not record
+    # it. Disambiguates calls that share a line with a symbol boundary.
+    column: int = -1
 
 @dataclass
 class TypeRef:
@@ -88,6 +94,32 @@ class HttpCallInfo:
 
 
 @dataclass
+class DispatchCase:
+    """A string-keyed ``switch`` case group whose body dispatches calls.
+
+    One entry per case body; stacked empty cases (``case "a": case "b":``)
+    contribute their keys to the body that follows them.
+    """
+
+    discriminant: str  # normalized switch value, e.g. "e.type"
+    prop: str  # last member segment of the discriminant ("type"), "" for a bare name
+    keys: list[str]  # string-literal case keys of the group
+    start_line: int  # the body-bearing `case` line through its end; calls inside get the keys
+    end_line: int
+    # The group also holds a ``default:`` or non-string case, so a call in it is
+    # also reached unconditionally (labelled direct too).
+    also_unkeyed: bool = False
+    # 0-based columns of the case start/end; -1 when unknown. They separate
+    # several cases written on one line.
+    start_col: int = -1
+    end_col: int = -1
+    # 0-based columns of the case start/end; -1 when unknown. They separate
+    # several cases written on one line.
+    start_col: int = -1
+    end_col: int = -1
+
+
+@dataclass
 class ParseResult:
     """Complete parse result for a single file."""
 
@@ -102,6 +134,16 @@ class ParseResult:
     variable_types: list[VarTypeInfo] = field(default_factory=list)
     endpoints: list[EndpointInfo] = field(default_factory=list)
     http_calls: list[HttpCallInfo] = field(default_factory=list)
+    dispatch_cases: list[DispatchCase] = field(default_factory=list)
+    # String-keyed dispatch, TS/JS only:
+    # (line, member identifier, role) for registry-record / handler-map members.
+    member_roles: list[tuple[int, str, str]] = field(default_factory=list)
+    # (prop, key, line, column) for message literals such as ``{ type: "x" }``.
+    message_literals: list[tuple[str, str, int, int]] = field(default_factory=list)
+    # (object name, literal key or "", line, column) for ``M[expr]`` subscripts.
+    map_reads: list[tuple[str, str, int, int]] = field(default_factory=list)
+    # Names of handler maps (``const M = { k: fn }``) defined in the file.
+    map_defs: list[str] = field(default_factory=list)
 
 class LanguageParser(ABC):
     """Base interface for language-specific parsers."""
