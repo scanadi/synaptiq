@@ -43,6 +43,7 @@ dependencies = [
     # Arrow COPY FROM is the measured-fastest bulk-load path (W2.3); promoted from
     # the former `fast-load` extra into core so default installs get the speed.
     "pyarrow>=17.0.0",
+    "pyyaml>=6.0",
 ]
 
 [project.urls]
