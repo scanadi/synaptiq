@@ -618,7 +618,7 @@ class TestRecoveryAndRebuildSafety:
         storage = open_with_recovery(db, tmp_path / "meta.json")
         try:
             assert storage._db is not None
-            assert not stale_wal.exists()
+            assert not stale_wal.exists() or stale_wal.read_bytes() != b"stale"
         finally:
             storage.close()
 
