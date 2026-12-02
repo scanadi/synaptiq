@@ -20,6 +20,12 @@ from synaptiq.core.graph.edge_roles import is_heuristic_edge, role_label, split_
 from synaptiq.core.graph.graph import KnowledgeGraph
 from synaptiq.core.ingestion.dead_code import _is_test_file
 from synaptiq.core.memory import MemoryStore
+from synaptiq.core.records.query import (
+    affected_governing_lines,
+    format_record_impact,
+    format_unclassified,
+    governing_lines,
+)
 from synaptiq.core.search.hybrid import hybrid_search
 from synaptiq.core.storage.base import StorageBackend
 from synaptiq.core.storage.ladybug_backend import deserialize_properties
@@ -470,6 +476,8 @@ def handle_context(
             for imp in importers:
                 lines.append(f"  -> {imp}{mark(imp)}")
 
+    lines.extend(governing_lines(storage, node))
+
     lines.append("")
     lines.append("Next: Use impact() if planning changes to this symbol.")
     return "\n".join(lines)
@@ -510,8 +518,9 @@ def handle_impact(
         return _not_found(storage, symbol)
 
     all_hits = storage.traverse_with_depth(start_node.id, depth, direction="callers")
+    rule_lines = governing_lines(storage, start_node)
     if not all_hits:
-        return f"No upstream callers found for '{symbol}'."
+        return "\n".join([f"No upstream callers found for '{symbol}'.", *rule_lines])
     # Epsilon: a path product like 0.75 * 0.8 must still count as "at 0.6".
     hits = [h for h in all_hits if h.confidence + 1e-9 >= min_confidence]
     if not hits:
@@ -519,6 +528,7 @@ def handle_impact(
             [
                 f"No upstream callers of '{symbol}' at or above confidence "
                 f"{min_confidence:.2f} ({len(all_hits)} below it).",
+                *rule_lines,
             ]
         )
 
@@ -552,9 +562,24 @@ def handle_impact(
             )
             counter += 1
 
+    lines.extend(rule_lines)
+    lines.extend(affected_governing_lines(storage, start_node, [hit.node for hit in hits]))
+
     lines.append("")
     lines.append("Tip: Review each affected symbol before making changes.")
     return "\n".join(lines)
+
+
+def handle_record_impact(storage: StorageBackend, record_id: str, depth: int = 1) -> str:
+    """A linked record's written links, governed code + callers, tests, neighbors."""
+    if not record_id or not record_id.strip():
+        return "Error: 'record_id' parameter is required and cannot be empty."
+    return format_record_impact(storage, record_id, depth=max(1, min(depth, MAX_TRAVERSE_DEPTH)))
+
+
+def handle_records_unclassified(storage: StorageBackend, all_tiers: bool = False) -> str:
+    """Computed record-to-record links that no written link classifies."""
+    return format_unclassified(storage, all_tiers=all_tiers)
 
 
 def handle_dead_code(storage: StorageBackend) -> str:

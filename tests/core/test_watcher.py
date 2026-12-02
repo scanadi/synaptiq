@@ -680,3 +680,46 @@ class TestWatcherIncrementalTier:
             if r.type is RelType.CALLS and (r.properties.get("confidence", 1.0) or 0) >= 0.8
         }
         assert inc_calls == full_calls
+
+
+class TestRecordOnlyEdits:
+    async def test_rule_only_edit_refreshes_records_without_code_reindex(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from synaptiq.core.ingestion import pipeline, record_linking
+
+        monkeypatch.setattr(watcher, "GLOBAL_PHASE_INTERVAL", 0.2)
+        repo = tmp_path / "repo"
+        (repo / "business-rules").mkdir(parents=True)
+        (repo / "synaptiq.toml").write_text('[records]\npaths = ["business-rules"]\n')
+        rule = repo / "business-rules" / "r1.md"
+        rule.write_text("---\nid: R1\n---\nold statement\n")
+
+        refreshes: list[str] = []
+        code_reindexes: list[object] = []
+        monkeypatch.setattr(
+            record_linking,
+            "refresh_linked_records",
+            lambda repo_path, storage: refreshes.append(rule.read_text()),
+        )
+        monkeypatch.setattr(pipeline, "run_incremental", lambda *a, **k: code_reindexes.append(1))
+        monkeypatch.setattr(pipeline, "apply_reindex", lambda *a, **k: code_reindexes.append(1))
+
+        stop = asyncio.Event()
+        task = asyncio.create_task(
+            watcher.watch_repo(repo, object(), stop_event=stop)  # type: ignore[arg-type]
+        )
+        try:
+            await asyncio.sleep(1.0)
+            rule.write_text("---\nid: R1\n---\nnew statement\n")
+            for _ in range(40):
+                if any("new statement" in text for text in refreshes):
+                    break
+                await asyncio.sleep(0.25)
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, timeout=10)
+
+        assert refreshes
+        assert "new statement" in refreshes[-1]
+        assert code_reindexes == []

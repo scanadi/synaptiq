@@ -63,6 +63,8 @@ from synaptiq.mcp.tools import (
     handle_list_repos,
     handle_query,
     handle_recall,
+    handle_record_impact,
+    handle_records_unclassified,
     handle_remember,
     handle_review_risk,
     handle_suggest,
@@ -707,6 +709,16 @@ def dispatch_tool(name: str, arguments: dict, storage: LadybugBackend) -> str:
             str(arguments.get("symbol", "")),
             depth=_as_int(arguments.get("depth"), 3),
             min_confidence=_as_float(arguments.get("min_confidence"), 0.0),
+        )
+    elif name == "synaptiq_record_impact":
+        result = handle_record_impact(
+            storage,
+            str(arguments.get("record_id", "")),
+            depth=_as_int(arguments.get("depth"), 1),
+        )
+    elif name == "synaptiq_records_unclassified":
+        result = handle_records_unclassified(
+            storage, all_tiers=_as_bool(arguments.get("all"), False)
         )
     elif name == "synaptiq_dead_code":
         result = handle_dead_code(storage)

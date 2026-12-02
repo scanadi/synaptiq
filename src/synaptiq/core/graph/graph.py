@@ -16,6 +16,7 @@ from synaptiq.core.graph.model import GraphNode, GraphRelationship, NodeLabel, R
 
 if TYPE_CHECKING:
     from synaptiq.core.ingestion.workspace import WorkspaceIndex
+    from synaptiq.core.records.model import RecordIndex
 
 
 class KnowledgeGraph:
@@ -38,6 +39,10 @@ class KnowledgeGraph:
         self._by_rel_type: dict[RelType, dict[str, GraphRelationship]] = defaultdict(dict)
         self._outgoing: dict[str, dict[str, GraphRelationship]] = defaultdict(dict)
         self._incoming: dict[str, dict[str, GraphRelationship]] = defaultdict(dict)
+
+        # Linked records resolved by the record-linking phase; persisted by
+        # ``bulk_load`` into tables outside NodeLabel, never part of the graph.
+        self.linked_records: RecordIndex | None = None
 
         # Workspace-package map (package.json names) the import phase resolves
         # bare JS/TS specifiers through; stamped into the manifest so the

@@ -12,6 +12,7 @@ from typing import Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
 
@@ -119,6 +120,18 @@ def _stored_embedding_model(data_dir: Path) -> str:
         )
     except (ValueError, OSError):
         return ""
+
+
+def _print_record_summary(index, *, changed: bool = False) -> None:
+    """Analyze output for linked records: one warning per problem, then the count."""
+    if index is None:
+        return
+    for warning in index.warnings:
+        _stderr_console.print(f"[yellow]Warning:[/yellow] {escape(warning)}")
+    detail = f"{index.unresolved_count} unresolved anchor(s)"
+    if changed:
+        detail += f", {index.changed_files} file(s) changed"
+    console.print(f"  {index.config.label + 's:':<16}{len(index.records)} ({detail})")
 
 
 def _run_analyze_incremental(
@@ -250,6 +263,7 @@ def _run_analyze_incremental(
         f"({changed} changed + {dependents} dependent), "
         f"{outcome.symbols_updated} symbol(s) updated"
     )
+    _print_record_summary(outcome.linked_records, changed=True)
     if profile and outcome.phase_timings:
         console.print()
         _print_phase_timing_table(outcome.phase_timings, sum(outcome.phase_timings.values()))
@@ -410,7 +424,7 @@ def _refresh_before_read(repo_path: Path) -> None:
     the lock file tried once, non-blocking; the index is re-checked against the
     manifest the plan was built from (another writer may have committed in the
     meantime), and the read-write window is only the open, the delta apply, the
-    manifest write. Embeddings follow the index's stored
+    manifest write and the record refresh. Embeddings follow the index's stored
     mode: an index without vectors never starts the encoder; one with vectors
     keeps its tier (``build_incremental_result`` carries it) and gets the
     background worker for the changed symbols only.
@@ -447,7 +461,10 @@ def _refresh_before_read(repo_path: Path) -> None:
         and not drift.unknown
         and not (drift.changed or drift.new or drift.deleted)
     )
-    if code_clean:
+    # Drift covers source files only; record files (``.md``) are compared by
+    # their RecordState fingerprint, as `analyze` re-links them on every run.
+    has_records = _records_configured(repo_path)
+    if code_clean and not has_records:
         return  # nothing changed since the index
 
     # Plan with no lock: read the stored manifest, drop the handle, compute.
@@ -457,8 +474,11 @@ def _refresh_before_read(repo_path: Path) -> None:
         return
     try:
         previous = reader.read_manifest()
+        records_stale = has_records and _records_changed(repo_path, reader)
     finally:
         reader.close()
+    if code_clean and not records_stale:
+        return
 
     # Both stamps are taken before the walk.
     head = current_git_head(repo_path)
@@ -478,7 +498,7 @@ def _refresh_before_read(repo_path: Path) -> None:
             f"full rebuild needed ({_reason_phrase(outcome.reason)}), run synaptiq analyze"
         )
         return
-    if outcome.changed_files == 0:
+    if outcome.changed_files == 0 and not records_stale:
         return
 
     if lock_mgr.try_acquire() is None:
@@ -495,6 +515,35 @@ def _refresh_before_read(repo_path: Path) -> None:
         # The answer's freshness line must describe the refreshed index, not
         # the drift cached a moment ago.
         drift_mod._cache.pop(str(data_dir), None)
+
+
+def _records_configured(repo_path: Path) -> bool:
+    """Whether ``synaptiq.toml`` enables linked records (a broken config counts)."""
+    from synaptiq.core.records.model import RecordsConfigError, load_config
+
+    try:
+        return load_config(repo_path) is not None
+    except RecordsConfigError:
+        return True
+
+
+def _records_changed(repo_path: Path, storage) -> bool:
+    """Whether the record files differ from the stored RecordState fingerprint."""
+    from synaptiq.core.ingestion.record_linking import read_stored_index
+    from synaptiq.core.records.model import (
+        RecordsConfigError,
+        discover_record_files,
+        fingerprint_files,
+        load_config,
+    )
+
+    stored = read_stored_index(storage)
+    try:
+        config = load_config(repo_path)
+        current = fingerprint_files(repo_path, discover_record_files(repo_path, config))
+    except (RecordsConfigError, OSError):
+        return True
+    return stored is None or current != stored.fingerprint
 
 
 def _last_indexed_stamp(meta_path: Path) -> str | None:
@@ -523,6 +572,7 @@ def _apply_refresh(repo_path, data_dir, db_path, outcome, previous, stamp, start
     from synaptiq.core.embeddings.embedder import embeddable_node_count
     from synaptiq.core.embeddings.lazy_worker import spawn_lazy_worker
     from synaptiq.core.ingestion.pipeline import build_incremental_result
+    from synaptiq.core.ingestion.record_linking import refresh_linked_records
 
     meta_path = data_dir / "meta.json"
     if _last_indexed_stamp(meta_path) != stamp:
@@ -539,6 +589,7 @@ def _apply_refresh(repo_path, data_dir, db_path, outcome, previous, stamp, start
             return
         writer.apply_graph_delta(outcome.delta)
         writer.write_manifest(outcome.new_manifest)
+        outcome.linked_records = refresh_linked_records(repo_path, writer)
     finally:
         writer.close()
 
@@ -555,9 +606,10 @@ def _apply_refresh(repo_path, data_dir, db_path, outcome, previous, stamp, start
         index=outcome.new_manifest.index,
         indexed_at=started_at,
     )
+    relinked = ", records re-linked" if outcome.linked_records is not None else ""
     _stderr_console.print(
         f"refreshed: {outcome.changed_files} file(s) changed, "
-        f"{outcome.symbols_updated} symbol(s) updated",
+        f"{outcome.symbols_updated} symbol(s) updated{relinked}",
         markup=False,
         highlight=False,
     )
@@ -942,6 +994,7 @@ def analyze(
         if result.embeddings > 0:
             tier_suffix = f" ({tier_name})" if tier_name != DEFAULT_TIER_NAME else ""
             console.print(f"  Embeddings:     {result.embeddings}{tier_suffix}")
+        _print_record_summary(result.linked_records)
         console.print(f"  Duration:       {result.duration_seconds:.2f}s")
 
         if profile and result.phase_timings:
@@ -1177,6 +1230,14 @@ def status() -> None:
     if embeddings_line is not None:
         console.print(f"  Embeddings:     {embeddings_line}")
 
+    records = stats.get("records")
+    if isinstance(records, dict):
+        label = f"{records.get('label', 'Record')}s:"
+        console.print(
+            f"  {label:<16}{records.get('count', 0)} "
+            f"({records.get('unresolved_anchors', 0)} unresolved anchor(s))"
+        )
+
 
 @app.command(name="list")
 def list_repos() -> None:
@@ -1257,6 +1318,40 @@ def impact(
     )
     # markup=False: rows carry literal "[heuristic]" tags Rich would swallow.
     console.print(result, markup=False, soft_wrap=True)
+
+
+rules_app = typer.Typer(
+    help="Linked records (e.g. business rules) configured in synaptiq.toml.",
+    no_args_is_help=True,
+)
+app.add_typer(rules_app, name="rules")
+
+
+@rules_app.command(name="impact")
+def rules_impact(
+    record_id: str = typer.Argument(..., help="Record id, e.g. br:billing/free-plan-access."),
+    depth: int = typer.Option(1, "--depth", "-d", help="Caller depth for governed code."),
+    refresh: bool = typer.Option(False, "--refresh", help=_REFRESH_OPTION_HELP),
+) -> None:
+    """Show a record's links, governed code and callers, tests, and computed neighbors."""
+    result = _run_read_tool(
+        "synaptiq_record_impact", {"record_id": record_id, "depth": depth}, refresh=refresh
+    )
+    console.print(escape(result), soft_wrap=True)
+
+
+@rules_app.command(name="unclassified")
+def rules_unclassified(
+    all_tiers: bool = typer.Option(
+        False,
+        "--all",
+        help="Show every tier ranked (shared caller > same file > co-change > depth-2).",
+    ),
+    refresh: bool = typer.Option(False, "--refresh", help=_REFRESH_OPTION_HELP),
+) -> None:
+    """List computed record links with no written link (independent_of counts as written)."""
+    result = _run_read_tool("synaptiq_records_unclassified", {"all": all_tiers}, refresh=refresh)
+    console.print(escape(result), soft_wrap=True)
 
 
 @app.command(name="dead-code")
@@ -1389,7 +1484,11 @@ def diff(
         console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
+    from synaptiq.core.records.query import diff_record_lines
+
     console.print(format_diff(result))
+    for line in diff_record_lines(repo_path, result):
+        console.print(escape(line))
     if not full:
         console.print(
             "[dim]Scoped diff: relationships limited to changed files. "
@@ -1658,6 +1757,14 @@ def _reindex_via_server(
         if val > 0:
             label = key.replace("_", " ").title()
             console.print(f"  {label + ':':<16}{val}")
+    records = result.get("records")
+    if isinstance(records, dict):
+        for warning in records.get("warnings") or []:
+            _stderr_console.print(f"[yellow]Warning:[/yellow] {escape(str(warning))}")
+        console.print(
+            f"  {records.get('label', 'Record') + 's:':<16}{records.get('count', 0)} "
+            f"({records.get('unresolved_anchors', 0)} unresolved anchor(s))"
+        )
     if "duration" in result:
         console.print(f"  {'Duration:':<16}{result['duration']:.2f}s")
 
@@ -1680,6 +1787,16 @@ def _reindex_stats_json(result, duration: float) -> str:
                 "dead_code": result.dead_code,
                 "coupled_pairs": result.coupled_pairs,
             },
+            "records": (
+                None
+                if result.linked_records is None
+                else {
+                    "label": result.linked_records.config.label,
+                    "count": len(result.linked_records.records),
+                    "unresolved_anchors": result.linked_records.unresolved_count,
+                    "warnings": result.linked_records.warnings,
+                }
+            ),
             "duration": round(duration, 2),
             "phase_timings": result.phase_timings,
         }

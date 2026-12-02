@@ -237,6 +237,35 @@ _INDEX_MANIFEST_DDL = (
 )
 
 
+# Linked-records tables (business rules and similar repo documents bound to
+# code). Like the manifest tables they stay outside ``NodeLabel`` — no
+# ``CodeRelation`` pairs, FTS, embeddings, communities or dead-code — and avoid
+# the ``id`` / ``name`` / ``file_path`` columns that unlabeled ``MATCH (n)``
+# queries read. Column order is contractual with
+# ``core.records.model.index_to_rows`` / ``rows_to_index``.
+_RECORD_TABLE_DDL: dict[str, str] = {
+    "LinkedRecord": (
+        "record_id STRING, label STRING, source_path STRING, data STRING, PRIMARY KEY(record_id)"
+    ),
+    "RecordAnchor": (
+        "anchor_key STRING, record_id STRING, anchor_index INT64, kind STRING, "
+        "anchor STRING, expects STRING, resolution STRING, governed_id STRING, "
+        "PRIMARY KEY(anchor_key)"
+    ),
+    "RecordLink": (
+        "link_key STRING, from_record STRING, to_record STRING, link_type STRING, "
+        "effect STRING, PRIMARY KEY(link_key)"
+    ),
+    "RecordState": "state_key STRING, data STRING, PRIMARY KEY(state_key)",
+}
+_RECORD_ROW_KEYS: dict[str, str] = {
+    "LinkedRecord": "records",
+    "RecordAnchor": "anchors",
+    "RecordLink": "links",
+}
+_RECORD_STATE_SINGLETON = "singleton"
+
+
 # Maximum number of read connections to keep in the pool.
 _MAX_POOL_SIZE = 8
 
@@ -1906,6 +1935,7 @@ class LadybugBackend:
             # it rides the swap into the live index (W3.2a). Best-effort — it
             # never raises, so it cannot abort the build.
             manifest = builder._write_full_manifest(graph)
+            builder._write_graph_records(graph)
         except BaseException:
             builder.close()
             self._remove_db_files(tmp_path)
@@ -2451,6 +2481,7 @@ class LadybugBackend:
             logger.debug("REL TABLE GROUP creation skipped", exc_info=True)
 
         self._create_manifest_tables()
+        self._create_record_tables()
 
         if build_fts:
             self._create_fts_indexes()
@@ -2550,6 +2581,12 @@ class LadybugBackend:
         old = self._conn
         self._conn = ladybug.Connection(self._db)
         self._prepared = {}
+        # Pooled read connections carry the same stale catalog: an unlabeled
+        # ``MATCH (n)`` on one of them scans every table and fails with
+        # ``Cannot find table catalog entry``. Bumping the generation retires
+        # them (closed on release, never re-pooled).
+        with self._pool_lock:
+            self._generation += 1
         if old is not None:
             try:
                 old.close()
@@ -2698,6 +2735,96 @@ class LadybugBackend:
             )
             return None
         return manifest
+
+    # ------------------------------------------------------------------
+    # Linked records — standalone tables, written like the manifest.
+    # ------------------------------------------------------------------
+
+    def _create_record_tables(self) -> None:
+        assert self._conn is not None
+        for table, columns in _RECORD_TABLE_DDL.items():
+            try:
+                self._conn.execute(f"CREATE NODE TABLE IF NOT EXISTS {table}({columns})")
+            except Exception:
+                logger.debug("record table %s creation skipped", table, exc_info=True)
+
+    def write_linked_records(self, index: Any) -> None:
+        """Replace every linked-record row with *index* (``None`` clears them).
+
+        Same DROP + re-CREATE + fresh-connection discipline as
+        :meth:`write_manifest` (fresh string storage, no stale catalog), with the
+        state singleton written last as the completion marker.
+        """
+        from synaptiq.core.records.model import index_to_rows
+
+        assert self._conn is not None
+        for table, columns in _RECORD_TABLE_DDL.items():
+            try:
+                self._conn.execute(f"DROP TABLE IF EXISTS {table}")
+            except Exception:
+                logger.debug("record table %s drop skipped", table, exc_info=True)
+            self._conn.execute(f"CREATE NODE TABLE {table}({columns})")
+        self._refresh_write_conn()
+        if index is None:
+            return
+        rows = index_to_rows(index)
+        for table, key in _RECORD_ROW_KEYS.items():
+            columns = [c.split()[0] for c in _RECORD_TABLE_DDL[table].split(", ")[:-1]]
+            stmt = f"CREATE (r:{table} {{" + ", ".join(f"{c}: ${c}" for c in columns) + "})"
+            for row in rows[key]:
+                self._conn.execute(stmt, parameters=dict(zip(columns, row, strict=True)))
+        self._conn.execute(
+            "CREATE (s:RecordState {state_key: $k, data: $d})",
+            parameters={"k": _RECORD_STATE_SINGLETON, "d": json.dumps(rows["state"])},
+        )
+
+    def read_linked_records(self) -> dict[str, Any] | None:
+        """Raw linked-record rows, or ``None`` when absent/unreadable/incomplete."""
+        try:
+            with self._read_conn() as conn:
+                state = self._drain(conn.execute("MATCH (s:RecordState) RETURN s.data"))
+                if not state or not state[0][0]:
+                    return None
+                records = self._drain(
+                    conn.execute(
+                        "MATCH (r:LinkedRecord) RETURN r.record_id, r.label, r.source_path, r.data"
+                    )
+                )
+                anchors = self._drain(
+                    conn.execute(
+                        "MATCH (a:RecordAnchor) RETURN a.anchor_key, a.record_id, "
+                        "a.anchor_index, a.kind, a.anchor, a.expects, a.resolution, "
+                        "a.governed_id"
+                    )
+                )
+                links = self._drain(
+                    conn.execute(
+                        "MATCH (l:RecordLink) RETURN l.link_key, l.from_record, "
+                        "l.to_record, l.link_type, l.effect"
+                    )
+                )
+        except Exception:
+            logger.debug("read_linked_records query failed", exc_info=True)
+            return None
+        return {
+            "state": json.loads(state[0][0]),
+            "records": records,
+            "anchors": anchors,
+            "links": links,
+        }
+
+    def _write_graph_records(self, graph: KnowledgeGraph) -> None:
+        """Persist ``graph.linked_records`` during :meth:`bulk_load` — best-effort."""
+        index = getattr(graph, "linked_records", None)
+        if index is None:
+            return
+        try:
+            self.write_linked_records(index)
+        except Exception:
+            logger.warning(
+                "linked-record write failed during bulk_load; the next analyze rewrites them",
+                exc_info=True,
+            )
 
     def read_manifest(self) -> Manifest | None:
         """Load the stored manifest, or ``None`` to force a full rebuild.

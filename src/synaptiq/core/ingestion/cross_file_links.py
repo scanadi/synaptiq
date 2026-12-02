@@ -25,6 +25,9 @@ on every build:
   rows whose link part changed, as one small :class:`GraphDelta`. A row's static
   part is its stored role minus link tokens, plus its confidence from the
   manifest, which never records link edges.
+
+Precedent: ``refresh_linked_records`` also re-resolves against storage after
+every apply, in ``run_incremental`` and in the watcher.
 """
 
 from __future__ import annotations

@@ -1286,8 +1286,12 @@ class TestReadCommandOutput:
 
     @pytest.mark.parametrize(
         ("argv", "handler"),
-        _READ_COMMANDS,
-        ids=_READ_IDS,
+        [
+            *_READ_COMMANDS,
+            (["rules", "impact", "br:x"], "handle_record_impact"),
+            (["rules", "unclassified"], "handle_records_unclassified"),
+        ],
+        ids=[*_READ_IDS, "rules-impact", "rules-unclassified"],
     )
     def test_read_command_never_wraps_long_lines(
         self, argv: list[str], handler: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2196,7 +2200,7 @@ class TestMcp:
     def test_mcp_calls_server_main(self) -> None:
         """MCP command should call asyncio.run(mcp_main())."""
         with patch("synaptiq.cli.main.asyncio", create=True):
-            with patch("synaptiq.mcp.server.main"):
+            with patch("synaptiq.mcp.server.main", new=MagicMock()):
                 # We need to mock at the import level inside the function
                 import asyncio as real_asyncio
 
@@ -2218,7 +2222,10 @@ class TestServe:
         """serve without --watch should behave like synaptiq mcp."""
         import asyncio as real_asyncio
 
-        with patch.object(real_asyncio, "run") as mock_run:
+        with (
+            patch("synaptiq.mcp.server.main", new=MagicMock()),
+            patch.object(real_asyncio, "run") as mock_run,
+        ):
             runner.invoke(app, ["serve"])
             mock_run.assert_called_once()
 

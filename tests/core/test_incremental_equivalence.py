@@ -429,12 +429,13 @@ def _tree_incremental_vs_full(
 
     ``watcher=True`` mirrors the watcher: the lossy per-file immediate tier
     (``parse_files`` + ``apply_reindex``) first, then ``run_incremental`` with
-    ``repair_inbound=True, apply=False`` and the calls its
+    ``repair_inbound=True, apply=False`` and the three calls its
     ``_apply_incremental`` makes. Asserts the update stayed incremental (or, with
     *expect_full*, was a full rebuild for that reason, dispatched like analyze)
     and strict-core equals a from-scratch full build; returns ``(outcome, graph)``.
     """
     from synaptiq.core.ingestion.pipeline import apply_reindex, parse_files
+    from synaptiq.core.ingestion.record_linking import refresh_linked_records
     from synaptiq.core.ingestion.walker import read_file
 
     root = tmp_path / "tree"
@@ -471,6 +472,7 @@ def _tree_incremental_vs_full(
         if watcher and expect_full is None:
             backend.apply_graph_delta(outcome.delta)
             backend.write_manifest(outcome.new_manifest)
+            refresh_linked_records(root, backend)
         inc_graph = backend.load_graph()
     finally:
         backend.close()

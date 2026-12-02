@@ -66,10 +66,15 @@ from synaptiq.core.ingestion.manifest import (
 )
 from synaptiq.core.ingestion.parser_phase import process_parsing
 from synaptiq.core.ingestion.processes import process_processes
+from synaptiq.core.ingestion.record_linking import (
+    process_record_linking,
+    refresh_linked_records,
+)
 from synaptiq.core.ingestion.structure import process_structure
 from synaptiq.core.ingestion.types import process_types
 from synaptiq.core.ingestion.walker import FileEntry, walk_repo
 from synaptiq.core.ingestion.workspace import WorkspaceIndex, discover_workspace
+from synaptiq.core.records.model import RecordIndex
 from synaptiq.core.storage.base import GraphDelta, StorageBackend
 
 logger = logging.getLogger(__name__)
@@ -98,6 +103,10 @@ class PipelineResult:
     dead_code: int = 0
     coupled_pairs: int = 0
     rest_links: int = 0
+    # Linked records (``synaptiq.toml`` ``[records]``): the resolved index, or
+    # None when the repo has no config. Feeds meta.json's stats.records and the
+    # analyze warnings for unresolved anchors.
+    linked_records: RecordIndex | None = None
     embeddings: int = 0
     # Embedding tier name ("quality" / "fast") this run encoded (or would
     # encode) with, set unconditionally from run_pipeline's `embedding_tier`
@@ -243,6 +252,9 @@ def run_pipeline(
 
         with timed_phase("Linking REST endpoints"):
             result.rest_links = process_cross_file_links(parse_data, graph, repo_path)
+
+        with timed_phase("Linking records"):
+            result.linked_records = process_record_linking(repo_path, graph)
 
         with timed_phase("Extracting heritage"):
             process_heritage(parse_data, graph)
@@ -504,6 +516,20 @@ def commit_full_index(storage: StorageBackend, graph: KnowledgeGraph, embeddings
         storage.store_embeddings(embeddings)
 
 
+def _records_stats(index: RecordIndex | None) -> dict:
+    """meta.json ``stats.records`` entry — absent when records are not configured."""
+    if index is None:
+        return {}
+    return {
+        "records": {
+            "label": index.config.label,
+            "count": len(index.records),
+            "unresolved_anchors": index.unresolved_count,
+            "warnings": len(index.warnings),
+        }
+    }
+
+
 def index_started_at() -> str:
     """``last_indexed_at`` value for an index whose walk starts now.
 
@@ -578,6 +604,7 @@ def write_meta(
             # later rebuilds always match the model that produced them.
             "embedding_model": result.embedding_model,
             "phase_timings": result.phase_timings,
+            **_records_stats(result.linked_records),
         },
         "last_index": {
             "mode": mode,
@@ -645,6 +672,7 @@ class IncrementalOutcome:
     dependents: int = 0
     symbols_updated: int = 0
     phase_timings: dict[str, float] = field(default_factory=dict)
+    linked_records: RecordIndex | None = None
 
     def upsert_graph(self) -> KnowledgeGraph:
         """A graph of just the delta's upserted nodes + fresh edges.
@@ -792,6 +820,7 @@ def build_incremental_result(data_dir: Path, outcome: IncrementalOutcome) -> Pip
     result.coupled_pairs = int(stats.get("coupled_pairs", 0) or 0)
     result.embeddings = int(stats.get("embeddings", 0) or 0)
     result.embedding_model = str(stats.get("embedding_model", "") or "")
+    result.linked_records = outcome.linked_records
     return result
 
 
@@ -911,12 +940,15 @@ def run_incremental(
             new_manifest, previous, plan, git_head_moved=git_head_moved, shas_head=git_head
         )
 
+    linked_records = None
     if apply:
         with timed("Applying delta to storage"):
             storage.apply_graph_delta(delta)
             storage.write_manifest(new_manifest)
         with timed("Refreshing cross-file links"):
             refresh_cross_file_links(storage, new_manifest, repo_path)
+        with timed("Linking records"):
+            linked_records = refresh_linked_records(repo_path, storage)
 
     symbols_updated = sum(1 for n in delta.nodes_upsert if n.id.startswith(_SYMBOL_ID_PREFIXES))
     return IncrementalOutcome(
@@ -931,4 +963,5 @@ def run_incremental(
         dependents=len(plan.dependents),
         symbols_updated=symbols_updated,
         phase_timings=timings,
+        linked_records=linked_records,
     )

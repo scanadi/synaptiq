@@ -383,6 +383,7 @@ async def watch_repo(
         stamp_full_manifest,
         write_meta,
     )
+    from synaptiq.core.ingestion.record_linking import record_paths_among, refresh_linked_records
 
     gitignore = load_gitignore(repo_path)
     data_dir = repo_path / ".synaptiq"
@@ -439,6 +440,7 @@ async def watch_repo(
         storage.apply_graph_delta(outcome.delta)
         storage.write_manifest(outcome.new_manifest)
         refresh_cross_file_links(storage, outcome.new_manifest, repo_path)
+        outcome.linked_records = refresh_linked_records(repo_path, storage)
 
     def _refresh_links_after_per_file() -> None:
         """Re-join cross-file links the per-file tier just detach-deleted.
@@ -515,8 +517,18 @@ async def watch_repo(
         )
         return True
 
+    async def _on_records_refresh() -> bool:
+        """Rule-only edits: re-resolve the record tables without a code reindex."""
+        if _stopped():
+            return False
+        await _run_under_write_lock(rwlock, refresh_linked_records, repo_path, storage)
+        logger.info("Refreshed linked records")
+        return True
+
     scheduler = _GlobalPhaseScheduler(coordinator, _on_build, stopped=_stopped)
     global_task = asyncio.create_task(scheduler.run())
+    records_scheduler = _GlobalPhaseScheduler(coordinator, _on_records_refresh, stopped=_stopped)
+    records_task = asyncio.create_task(records_scheduler.run())
 
     logger.info("Watching %s for changes...", repo_path)
 
@@ -571,6 +583,24 @@ async def watch_repo(
                     for rel_path in deleted:
                         hashed[rel_path] = None
                     scheduler.notify(hashed)
+
+                # Step 6: Record files (business rules) are not code, so they
+                # skip the reindex above; they get their own debounced refresh.
+                relative_by_path: dict[str, Path] = {}
+                for abs_path in changed_paths:
+                    with contextlib.suppress(ValueError, OSError):
+                        relative_by_path[abs_path.relative_to(repo_path).as_posix()] = abs_path
+                record_paths = record_paths_among(repo_path, relative_by_path)
+                if record_paths:
+                    record_hashes: dict[str, str | None] = {}
+                    for rel in record_paths:
+                        record_file = relative_by_path[rel]
+                        record_hashes[rel] = (
+                            _content_hash(record_file.read_text(encoding="utf-8", errors="replace"))
+                            if record_file.is_file()
+                            else None
+                        )
+                    records_scheduler.notify(record_hashes)
             except Exception:
                 # One bad batch must not kill the watcher — a dead watcher
                 # silently serves an ever-staler index.
@@ -581,7 +611,10 @@ async def watch_repo(
                 break
     finally:
         global_task.cancel()
+        records_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await global_task
+        with contextlib.suppress(asyncio.CancelledError):
+            await records_task
 
     logger.info("Watch stopped. Total files reindexed: %d", files_changed)

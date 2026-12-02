@@ -194,6 +194,44 @@ Symbols removed (1):
   - old_charge (Function) -- src/payments/legacy.py
 ```
 
+### Linked Records (Business Rules)
+
+A repository can commit documents that govern code — e.g. business rules — and
+have Synaptiq bind them to the graph. Enable it with a `synaptiq.toml` at the
+repo root (no file means the feature is off and output is unchanged):
+
+```toml
+[records]
+paths = ["business-rules"]          # folders scanned for *.md records
+label = "Rule"                      # shown in output ("Governing rules", "Rules: 25")
+id_prefix = "br:"                   # every record id must start with this
+link_types = ["depends_on", "overrides", "supersedes", "independent_of"]
+independent_link_types = ["independent_of"]
+
+[records.computed]                  # optional; these are the defaults
+max_anchor_callers = 10             # anchors with this many direct callers are skipped
+max_caller_lines = 800              # longer callers are skipped
+```
+
+Each record is Markdown with YAML frontmatter: `id`, `status`, `disputed`,
+`governs` (anchors) and `links` (`{id, effect}` entries or plain ids). A
+`symbol: path#Name` anchor binds on file path plus name (a same-named symbol in
+another file never matches); `path: dir/or/file` binds File nodes. A name the
+file declares but Synaptiq does not index (e.g. a TS `const`) is kept as a
+declared anchor. Every other anchor kind (`column`, `flag`, `route`, `env`,
+`external`) is listed as an external anchor. `analyze` warns once per anchor that
+resolves to nothing and continues; record-only edits refresh on an incremental
+`analyze`.
+
+`context` and `impact` print the records governing a symbol, `diff` lists the
+records governing changed symbols, and `status` shows the record count. Computed
+links between records are suggestions ranked: shared direct caller (or shared
+anchor, or one anchor calling the other) > same file > co-change > depth-2
+overlap; File-node, test and over-long callers and high fan-in anchors are
+excluded. `rules unclassified` lists only the shared-caller tier (with a count
+per tier); `--all` lists every tier. Records live in tables outside the code graph (`LinkedRecord`,
+`RecordAnchor`, `RecordLink`, `RecordState`), so Cypher can read them too.
+
 ---
 
 ## 🌐 Supported Languages
@@ -315,7 +353,15 @@ synaptiq dead-code               List all detected dead code
 synaptiq cypher QUERY            Execute a raw Cypher query (read-only)
 
 synaptiq watch                   Watch mode — live re-indexing on file changes
-synaptiq diff BASE..HEAD         Structural branch comparison
+synaptiq diff BASE..HEAD         Structural branch comparison (+ governing records)
+
+synaptiq rules impact ID         A linked record's written links (with effect
+                                  lines), governed code + callers, tests, external
+                                  anchors and computed neighbors
+    --depth / -d N               Caller depth for governed code (default: 1)
+synaptiq rules unclassified      Computed record links with no written link
+                                  (shared-caller tier by default)
+    --all                        Show every tier ranked
 
 synaptiq setup                   Print MCP configuration JSON
     --claude                     For Claude Code
